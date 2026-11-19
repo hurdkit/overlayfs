@@ -220,6 +220,13 @@ prepare_writes (const struct layer_obj *upper, const struct layer_obj *work)
   if (err)
     error (1, err, "cannot prepare --workdir %s", opt_work);
 
+  /* Recovery found a state it must not touch and has said so.  */
+  if (ovl_env.failed)
+    {
+      mut_exit (m, NULL);
+      return;
+    }
+
   err = txn_selftest (m, &ovl_env, &what);
   if (err)
     fprintf (stderr, "overlayfs: mounting read-only: the filesystem of "

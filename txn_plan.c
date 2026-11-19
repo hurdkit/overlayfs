@@ -30,7 +30,17 @@
 
    A guard is cleared only after every directory the window touched was
    synced, the staging directory included, so the guard cannot go while
-   the window is still open on disk.  */
+   the window is still open on disk.
+
+   A rename between the staging directory and upper is two directory
+   writes, and a machine crash may keep either one alone.  With only the
+   new name kept, the directory has both names, and the next mount would
+   empty it through the one in the staging directory.  So the directory
+   the name left is synced first, right after the rename, and the other
+   one after it; once the first sync is done the directory has at most
+   one name.  Inside that short window a guard tells recovery which
+   directory of upper the name in the staging directory may belong to
+   (txn_exec.c, guard_resolve).  */
 
 #include "txn.h"
 
@@ -160,6 +170,8 @@ plan_rmdir (const struct slot *s, struct plan *p)
 	 removal.  */
       add_rename (p, R_SRC_DIR, N_SRC, R_STAGING, N_TMP1, true, SV_NEW);
       add_commit (p);
+      add_dir_name (p, ST_SYNC, R_SRC_DIR, N_NONE, SV_NEW);
+      add_dir_name (p, ST_SYNC, R_STAGING, N_NONE, SV_NEW);
       add_dir_name (p, ST_PURGE_WORK, R_STAGING, N_TMP1, SV_NEW);
     }
   else
@@ -216,6 +228,7 @@ plan_mkdir (const struct slot *s, struct plan *p)
     {
       add_rename (p, R_STAGING, N_TMP0, R_SRC_DIR, N_SRC, true, SV_NEW);
       add_commit (p);
+      add_dir_name (p, ST_SYNC, R_STAGING, N_NONE, SV_NEW);
       return 0;
     }
 
@@ -229,8 +242,8 @@ plan_mkdir (const struct slot *s, struct plan *p)
   add_dir_name (p, ST_UNLINK, R_SRC_DIR, N_SRC, SV_WINDOW);
   add_rename (p, R_STAGING, N_TMP0, R_SRC_DIR, N_SRC, true, SV_NEW);
   add_commit (p);
-  add_dir_name (p, ST_SYNC, R_SRC_DIR, N_NONE, SV_NEW);
   add_dir_name (p, ST_SYNC, R_STAGING, N_NONE, SV_NEW);
+  add_dir_name (p, ST_SYNC, R_SRC_DIR, N_NONE, SV_NEW);
   add (p, ST_GUARD_CLEAR, SV_NEW);
   return 0;
 }
@@ -246,6 +259,7 @@ plan_copyup (bool is_dir, bool with_data, bool detached, struct plan *p)
       add_obj (p, ST_SYNC, R_TMP0, SV_OLD);
       add_rename (p, R_STAGING, N_TMP0, R_SRC_DIR, N_SRC, true, SV_NEW);
       add_commit (p);
+      add_dir_name (p, ST_SYNC, R_STAGING, N_NONE, SV_NEW);
       add_obj (p, ST_SET_TIMES, R_TMP0, SV_NEW);
     }
   else

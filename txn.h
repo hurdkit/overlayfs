@@ -29,12 +29,23 @@
    CRASH MODELS
    M1  The translator dies between two RPCs.  Upper holds exactly a
        prefix of the plan.
-   M2  The machine dies.  A name change survives only if every
-       directory it touched was synced afterwards; a file's data and
-       attributes survive only if the file was synced afterwards.  Any
-       subset of the unsynced changes may be missing.  One rename is
-       taken as whole or missing, never half: the overlay cannot be
-       more durable than its upper filesystem's own rename.
+   M2  The machine dies.  A name change survives only if its directory
+       was synced afterwards; a file's data and attributes survive only
+       if the file was synced afterwards.  Any subset of the unsynced
+       changes may be missing.  A rename between two directories is
+       taken both ways a filesystem may write it: as one change, whole
+       or missing, durable once both directories were synced; and as
+       two changes, the name entering one directory and leaving the
+       other, each durable with its own directory (ext2fs writes each
+       directory on its own).  With one of the two lost, the object has
+       both names or no name.
+
+       Where an operation is itself one rename in upper between two
+       directories, that is also what a machine crash can leave of it:
+       the overlay cannot be more durable than its upper filesystem's
+       own rename.  Every other rename a plan makes is between upper
+       and the staging directory, and there the plans and recovery
+       keep to the old view or the new one (see STAGED DIRECTORIES).
 
    THE VISIBLE RULE
    Each step is labelled with the merged view a crash after it leaves
@@ -69,6 +80,21 @@
    Each rule leaves a state in which it does nothing, so recovery can
    be interrupted and run again.  Every window therefore ends in the
    old view or the new one, never in between.
+
+   STAGED DIRECTORIES
+   A directory is published by a rename out of the staging directory
+   and retired by a rename into it, and recovery empties and removes
+   what it finds there.  A directory that a machine crash left with a
+   name in the staging directory and one in upper would lose its
+   whiteouts and its marker that way.  Two rules prevent it.  A plan
+   syncs both directories of such a rename before it ends and before it
+   purges, the one the name left first, so a finished plan leaves no
+   directory with both names.  Inside a guard, recovery compares the
+   directory in each guarded slot with what the staging directory
+   holds; if one is the same directory, it applies the rules, keeps the
+   record, wipes nothing, says so and sets env->failed.  No RPC takes
+   one name off such a directory, so a filesystem check has to; the
+   mount after it finishes the recovery.
 
    AFTER A FAILED STEP
    Before the commit, the executor undoes the renames, links and
@@ -340,7 +366,9 @@ error_t guard_decode (const char *buf, size_t len, unsigned *flags,
 		      struct guard_slot *slots, unsigned *n);
 
 /* Resolve the guard by the rules at the top of this file, then wipe the
-   staging directory.  A directory rename that recovery cannot finish
+   staging directory; neither removes the record nor wipes when a
+   guarded directory also has a name in the staging directory (STAGED
+   DIRECTORIES), and sets ENV->failed then.  A directory rename that recovery cannot finish
    (the upper filesystem refuses it) falls back to the third rule: the
    target stays removed.  Idempotent: a
    crash anywhere inside it and a second run give the same result.  The

@@ -17,9 +17,39 @@ MUTANTS = [
     ("directory copy-up is not synced before it gets its name", "txn_plan.c",
      "      add_obj (p, ST_SYNC, R_TMP0, SV_OLD);\n"
      "      add_rename (p, R_STAGING, N_TMP0, R_SRC_DIR, N_SRC, true, SV_NEW);\n"
-     "      add_commit (p);\n      add_obj (p, ST_SET_TIMES",
+     "      add_commit (p);\n"
+     "      add_dir_name (p, ST_SYNC, R_STAGING, N_NONE, SV_NEW);\n"
+     "      add_obj (p, ST_SET_TIMES",
      "      add_rename (p, R_STAGING, N_TMP0, R_SRC_DIR, N_SRC, true, SV_NEW);\n"
+     "      add_commit (p);\n"
+     "      add_dir_name (p, ST_SYNC, R_STAGING, N_NONE, SV_NEW);\n"
+     "      add_obj (p, ST_SET_TIMES"),
+    ("directory copy-up leaves the staging directory unsynced after the "
+     "rename", "txn_plan.c",
+     "      add_commit (p);\n"
+     "      add_dir_name (p, ST_SYNC, R_STAGING, N_NONE, SV_NEW);\n"
+     "      add_obj (p, ST_SET_TIMES",
      "      add_commit (p);\n      add_obj (p, ST_SET_TIMES"),
+    ("mkdir leaves the staging directory unsynced after the rename",
+     "txn_plan.c",
+     "      add_commit (p);\n"
+     "      add_dir_name (p, ST_SYNC, R_STAGING, N_NONE, SV_NEW);\n"
+     "      return 0;",
+     "      add_commit (p);\n      return 0;"),
+    ("rmdir of an upper-only directory empties it in the staging directory "
+     "before the move is synced", "txn_plan.c",
+     "      add_commit (p);\n"
+     "      add_dir_name (p, ST_SYNC, R_SRC_DIR, N_NONE, SV_NEW);\n"
+     "      add_dir_name (p, ST_SYNC, R_STAGING, N_NONE, SV_NEW);\n"
+     "      add_dir_name (p, ST_PURGE_WORK, R_STAGING, N_TMP1, SV_NEW);\n"
+     "    }\n  else\n    {",
+     "      add_commit (p);\n"
+     "      add_dir_name (p, ST_PURGE_WORK, R_STAGING, N_TMP1, SV_NEW);\n"
+     "    }\n  else\n    {"),
+    ("recovery empties a staged directory that upper still names",
+     "txn_exec.c",
+     "  if (!g->exists || g->kind != PR_DIR)\n    return 0;",
+     "  return 0;"),
     ("file rename does not sync the new name before the whiteout", "txn_plan.c",
      "  add_dir_name (p, ST_SYNC, R_DST_DIR, N_NONE, SV_WINDOW);\n", ""),
     ("file rename puts the whiteout first", "txn_plan.c",
@@ -68,12 +98,10 @@ MUTANTS = [
      "      add (p, ST_GUARD_CLEAR, SV_NEW);\n"
      "      add_dir_name (p, ST_PURGE_WORK"),
     ("rmdir of a merged directory plans no step", "txn_plan.c",
-     "      add_rename (p, R_SRC_DIR, N_SRC, R_STAGING, N_TMP1, true, SV_NEW);\n"
-     "      add_commit (p);\n"
+     "      add_dir_name (p, ST_SYNC, R_STAGING, N_NONE, SV_NEW);\n"
      "      add_dir_name (p, ST_PURGE_WORK, R_STAGING, N_TMP1, SV_NEW);\n"
      "    }\n  else\n    {",
-     "      add_rename (p, R_SRC_DIR, N_SRC, R_STAGING, N_TMP1, true, SV_NEW);\n"
-     "      add_commit (p);\n"
+     "      add_dir_name (p, ST_SYNC, R_STAGING, N_NONE, SV_NEW);\n"
      "      add_dir_name (p, ST_PURGE_WORK, R_STAGING, N_TMP1, SV_NEW);\n"
      "    }\n  else if (0)\n    {"),
     ("mkdir over a whiteout has no guard", "txn_plan.c",

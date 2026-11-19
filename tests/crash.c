@@ -34,7 +34,15 @@
        at each of its mutations and requires the same view;
      - M2: at each of those points, and at the end, drops every subset
        of the name changes that were not synced, mounts, and requires
-       the old view or the new view;
+       the old view or the new view.  This runs twice: with a rename
+       between two directories whole or missing, and with it as two
+       changes, one per directory.  In the second run, where the
+       operation is itself one such rename in upper, the states the
+       upper filesystem's own rename can leave are accepted too: the
+       object under both names, or under neither.  After a finished
+       plan no directory may be left with a name in the staging
+       directory and one in upper, in any subset: the next mount
+       empties what it finds in the staging directory;
      - fails each layer mutation in turn, and separately that one and
        all after it, and requires a legal view at once (first case) and
        after the next mount (both).
@@ -674,6 +682,60 @@ legal (const struct view *v, bool lenient)
     || view_eq (v, &VN, lenient ? new_path : NULL);
 }
 
+/* The plan renames the source to the target with one rename in upper,
+   between two directories.  */
+static bool plan_renames_across;
+
+/* What a machine crash makes of that one rename when it keeps the
+   change to one directory only: both names, or the source gone with
+   the target as it was or already cleared for the rename.  The overlay
+   cannot be more durable than its upper filesystem's own rename.  */
+static bool
+rename_torn (const struct view *v, const struct run *r)
+{
+  struct view t;
+
+  if (!plan_renames_across || !model_torn_renames)
+    return false;
+  t = VN;
+  for (int i = 0; i < V0.n; i++)
+    if (strcmp (V0.e[i].path, "p/n") == 0 || under (V0.e[i].path, "p/n"))
+      view_add (&t, V0.e[i].path, V0.e[i].kind, V0.e[i].data, V0.e[i].mode,
+		V0.e[i].uid);
+  if (view_eq (v, &t, NULL))
+    return true;
+  t = V0;
+  view_remove (&t, "p/n");
+  if (view_eq (v, &t, NULL))
+    return true;
+  view_remove (&t, dst_path (r));
+  return view_eq (v, &t, NULL);
+}
+
+static bool
+reaches (int from, int target)
+{
+  if (from == target)
+    return true;
+  if (model.obj[from].kind == MK_DIR)
+    for (int i = 0; i < model.obj[from].nent; i++)
+      if (reaches (model.obj[from].ent[i].obj, target))
+	return true;
+  return false;
+}
+
+static void
+check_no_staging_alias (int staging, unsigned drop)
+{
+  const struct mobj *st = &model.obj[staging];
+  for (int i = 0; i < st->nent; i++)
+    if (model.obj[st->ent[i].obj].kind == MK_DIR
+	&& reaches (model.root[0], st->ent[i].obj))
+      fail ("M2: after the finished plan, lost set %#x leaves a directory "
+	    "of upper with the name %s in the staging directory", drop,
+	    st->ent[i].name);
+}
+
 static void
 complain (const char *what, const struct view *got)
 {
@@ -696,11 +758,9 @@ check_staging_clean (const char *when)
       fail ("%s: the guard is still there", when);
 }
 
-/* The view the label of the last finished step promises.  */
 static bool
-label_holds (const struct view *v, unsigned done)
+view_labelled (const struct view *v, enum step_view label)
 {
-  enum step_view label = done ? out.plan.steps[done - 1].after : SV_OLD;
   switch (label)
     {
     case SV_OLD: return view_eq (v, &V0, NULL);
@@ -711,11 +771,24 @@ label_holds (const struct view *v, unsigned done)
   return false;
 }
 
+/* The view the label of the last finished step promises.  The step
+   that publishes the guard is several layer calls, and the record
+   counts from its link on, before the step has ended.  */
+static bool
+label_holds (const struct view *v, unsigned done)
+{
+  if (view_labelled (v, done ? out.plan.steps[done - 1].after : SV_OLD))
+    return true;
+  return done < out.plan.nsteps && out.plan.steps[done].op == ST_GUARD_SET
+    && view_labelled (v, out.plan.steps[done].after);
+}
+
 /* The machine died and left BASE; now it dies again inside the
    recovery, at each of its mutations, losing each subset of what the
    recovery had not synced.  */
 static void
-check_m2_recovery (const struct model *base, unsigned at, uint32_t drop)
+check_m2_recovery (const struct run *r, const struct model *base, unsigned at,
+		   uint32_t drop)
 {
   static struct model stopped;
   static struct mop log_stopped[MLOG_MAX];
@@ -750,7 +823,7 @@ check_m2_recovery (const struct model *base, unsigned at, uint32_t drop)
 	  mount ();
 	  view_take (&got, 0);
 	  n_m2_recovery++;
-	  if (!legal (&got, true))
+	  if (!legal (&got, true) && !rename_torn (&got, r))
 	    {
 	      char what[200];
 	      snprintf (what, sizeof what, "M2: machine dies before mutation "
@@ -810,6 +883,11 @@ check_run (const struct run *r)
       complain ("the whole plan does not give the new view", &got);
       return;
     }
+  plan_renames_across = false;
+  for (unsigned i = 0; i < out.plan.nsteps; i++)
+    if (out.plan.steps[i].op == ST_RENAME && out.plan.steps[i].dir == R_SRC_DIR
+	&& out.plan.steps[i].dir2 == R_DST_DIR && !r->same_dir)
+      plan_renames_across = true;
   if (txn_recover (&the_mut, &env, NULL))
     fail ("recovery after a finished plan fails");
   view_take (&got, 0);
@@ -878,34 +956,44 @@ check_run (const struct run *r)
 	  check_staging_clean ("M1, recovery twice");
 	}
 
-      /* M2.  */
-      model = crashed;
-      model_nlog = nlog_saved;
-      memcpy (model_log, log_saved, sizeof log_saved);
-      unsigned loose = model_machine_died (&s0, 0);
-      if (loose > 14)
+      /* M2, with a rename between two directories whole or missing,
+	 then with each half of it kept or lost on its own.  */
+      for (int torn = 0; torn < 2; torn++)
 	{
-	  fail ("M2: %u unsynced name changes, too many to enumerate", loose);
-	  continue;
-	}
-      for (uint32_t drop = 0; drop < 1u << loose; drop++)
-	{
+	  model_torn_renames = torn;
 	  model = crashed;
 	  model_nlog = nlog_saved;
 	  memcpy (model_log, log_saved, sizeof log_saved);
-	  model_machine_died (&s0, drop);
-	  m2base = model;
-	  mount ();
-	  view_take (&got, 0);
-	  n_m2++;
-	  if (!legal (&got, true))
+	  unsigned loose = model_machine_died (&s0, 0);
+	  if (loose > 14)
 	    {
-	      char what[96];
-	      snprintf (what, sizeof what, "M2: machine dies before mutation "
-			"%u, lost set %#x of %u", at, (unsigned) drop, loose);
-	      complain (what, &got);
+	      fail ("M2: %u unsynced name changes, too many to enumerate",
+		    loose);
+	      continue;
 	    }
-	  check_m2_recovery (&m2base, at, drop);
+	  for (uint32_t drop = 0; drop < 1u << loose; drop++)
+	    {
+	      model = crashed;
+	      model_nlog = nlog_saved;
+	      memcpy (model_log, log_saved, sizeof log_saved);
+	      model_machine_died (&s0, drop);
+	      m2base = model;
+	      if (at == total + 1)
+		check_no_staging_alias (env0.staging.o.handle - 1, drop);
+	      mount ();
+	      view_take (&got, 0);
+	      n_m2++;
+	      if (!legal (&got, true) && !rename_torn (&got, r))
+		{
+		  char what[96];
+		  snprintf (what, sizeof what, "M2%s: machine dies before "
+			    "mutation %u, lost set %#x of %u",
+			    torn ? ", torn renames" : "", at, (unsigned) drop,
+			    loose);
+		  complain (what, &got);
+		}
+	      check_m2_recovery (r, &m2base, at, drop);
+	    }
 	}
     }
 

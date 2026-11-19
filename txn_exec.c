@@ -464,8 +464,51 @@ guarded_look (struct txn_env *env, const struct guard_slot *slot,
   return 0;
 }
 
+/* A machine crash can keep half of a rename between upper and the
+   staging directory, and then one directory has a name in each.  No
+   RPC takes one name off such a directory without emptying it, so the
+   record and the directory stay as they are, for a filesystem check to
+   settle, and nothing is written until the next mount.  The rules for
+   the record still run: they fill a slot that is absent and move a
+   directory into one, and such a directory fills its slot.  The name
+   of the one found goes to LOG.  */
 static error_t
-guard_resolve (struct mut *m, struct txn_env *env)
+staged_twice (struct txn_env *env, const struct guarded *g,
+	      const struct names *staged, bool *twice,
+	      void (*log) (const char *msg, const char *name))
+{
+  *twice = false;
+  if (!g->exists || g->kind != PR_DIR)
+    return 0;
+  for (size_t at = 0; at < staged->len; at += strlen (staged->buf + at) + 1)
+    {
+      struct probe p;
+
+      layer_probe (&env->staging.o, staged->buf + at, false, &p);
+      if (p.kind == PR_ERROR)
+	return p.err;
+      if (p.kind != PR_DIR && p.kind != PR_NONDIR)
+	continue;
+      layer_put (&p.obj);
+      if (p.kind == PR_DIR && p.st.real_ino == g->st.real_ino
+	  && p.st.gen == g->st.gen)
+	{
+	  *twice = true;
+	  if (log)
+	    log ("is also a directory of --upperdir, which a crash left "
+		 "under two names: mounting read-only; check the filesystem "
+		 "of --upperdir (fsck) and mount again", staged->buf + at);
+	  return 0;
+	}
+    }
+  return 0;
+}
+
+/* *STUCK: the record stays and the staging directory must not be
+   wiped.  */
+static error_t
+guard_resolve (struct mut *m, struct txn_env *env, const struct names *staged,
+	       bool *stuck, void (*log) (const char *msg, const char *name))
 {
   struct guard_slot *slots = NULL;
   struct guarded g[2] = { { .exists = false }, { .exists = false } };
@@ -507,6 +550,8 @@ guard_resolve (struct mut *m, struct txn_env *env)
     err = guard_decode (buf, len, &flags, slots, &n);
   for (unsigned i = 0; !err && i < n; i++)
     err = guarded_look (env, &slots[i], &g[i]);
+  for (unsigned i = 0; !err && i < n && !*stuck; i++)
+    err = staged_twice (env, &g[i], staged, stuck, log);
 
   /* Each change is synced before the record that asked for it goes.  */
   if (!err && (flags & GUARD_RENAME) && g[0].exists && g[1].exists)
@@ -550,7 +595,7 @@ guard_resolve (struct mut *m, struct txn_env *env)
       layer_put (&g[i].dir.o);
   free (slots);
   free (buf);
-  if (!err)
+  if (!err && !*stuck)
     err = guard_remove (m, env);
   return err;
 }
@@ -560,13 +605,16 @@ txn_recover (struct mut *m, struct txn_env *env,
 	     void (*log) (const char *msg, const char *name))
 {
   struct names names;
-  error_t err = guard_resolve (m, env);
+  bool stuck = false;
+  error_t err = list_names (&env->staging.o, &names);
 
-  if (!err)
-    err = list_names (&env->staging.o, &names);
   if (err)
     return err;
-  for (size_t at = 0; !err && at < names.len; at += strlen (names.buf + at) + 1)
+  err = guard_resolve (m, env, &names, &stuck, log);
+  if (stuck)
+    env->failed = true;
+  for (size_t at = 0; !err && !stuck && at < names.len;
+       at += strlen (names.buf + at) + 1)
     err = purge_staged (m, env, names.buf + at, log);
   free (names.buf);
   return err;

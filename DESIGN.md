@@ -412,13 +412,30 @@ replays each of them against an in-memory layer for every state of the
 slots, stops before every layer mutation, and checks the merged view after
 the next mount. The crash models are in `txn.h`: M1, the translator dies
 between two RPCs and upper holds a prefix of the plan; M2, the machine dies,
-and a name change survives only if every directory it touched was synced
-afterwards, a file's data and attributes only if the file was. One rename
-is taken as whole or missing, never half, because the overlay cannot be
-more durable than its upper filesystem's own rename.
+and a name change survives only if its directory was synced afterwards, a
+file's data and attributes only if the file was.
+
+M2 takes a rename between two directories both ways a filesystem may write
+it, and the matrix runs both. As one change, whole or missing, durable once
+both directories were synced: a filesystem with a journal. As two changes,
+the name entering one directory and leaving the other, each durable with
+its own directory: ext2fs writes each directory on its own, so a power loss
+can leave the object under both names or under neither. The first stage 2
+model had only the first form (review finding A2a).
 
 "Safe" means: the merged view after the crash and the next mount is the old
-view or the new view. An earlier draft allowed two third states for rename
+view or the new view. There is one exception, and it is the upper
+filesystem's: where the operation is itself one `dir_rename` in upper
+between two directories (plan 7 with nothing below the source name, step 4
+of plan 8), a torn rename leaves what it leaves on the bare filesystem. A
+file can have both names, or neither: then the file is gone, with the
+target as it was. A directory likewise. The overlay cannot be more durable
+than its upper filesystem's own rename; a directory cannot be linked under
+a second name first, so no order of steps would help a directory, and for a
+file it would take the guarded plan below, with its syncs, on every rename
+across directories. Every other rename a plan makes is between upper and the
+staging directory, and those are safe in the strict sense (see "Staged
+directories" below). An earlier draft allowed two third states for rename
 (both names of a file; an empty target directory removed); the guard record
 now says that a rename is under way, and recovery finishes it. `U_D` is
 the upper directory of the parent `D`, `N` the name, `WH` the shared
@@ -430,6 +447,34 @@ Two rules shaped every list, and the matrix found both:
   deleted name back, and the step that relies on it.
 - A guard is removed only after every directory the window touched was
   synced, the staging directory and a rename's source included.
+- After a rename between upper and the staging directory, both directories
+  are synced before the plan ends and before anything is purged, the one
+  the name left first.
+
+**Staged directories.** A directory is published by a rename out of `S`
+and retired by a rename into it, and the mount wipes `S`: it deletes the
+whiteouts and the marker inside each directory there and removes it. If a
+power loss keeps only the new name of such a rename, one directory has a
+name in `S` and one in upper, and the wipe would strip a live directory of
+its whiteouts and its marker: deleted lower names would come back. Review
+finding A2a showed that a directory copy-up left that open for as long as
+`S` stayed unsynced. Two things close it. Every plan syncs both
+directories of such a rename (third rule above), so a finished plan leaves
+no directory with both names; the matrix checks that after every finished
+plan, for every subset. Between the rename and those syncs a crash can
+still leave both names. Where the directory holds something the wipe would
+delete, the plan is inside a guard, and recovery compares the directory in
+each guarded slot with the directories in `S` by inode number and
+generation. If one is the same directory, recovery applies the three rules
+(they only fill an absent slot), keeps the guard, wipes nothing, prints the
+name, and the overlay is mounted read-only: no RPC takes one name off a
+directory that has two, so a filesystem check must, and the mount after it
+finishes the recovery. Without a guard (a plain mkdir, a directory
+copy-up) the directory in `S` is empty, and the wipe removes that name
+with `dir_rmdir`. The view is the new one. What `dir_rmdir` does to a
+directory that has a second name is the upper filesystem's business; a
+filesystem that lost power in the middle of a rename needs its check
+before it is used, with or without an overlay.
 
 **The guard record** is a file `guard` in the work directory: one or two
 slots, each the path of a directory below the upper root and a name, and
@@ -474,8 +519,10 @@ while open gets steps 1 to 4 only and stays unnamed.
 3. `file_sync (S/#k)`: the attributes are on disk before the name.
 4. `dir_rename (S/#k -> U_parent/name, excl)`. **Commit.** An empty upper
    directory with the lower one's attributes merges to the same view.
-5. Set the directory's times again: moving it changed them.
-6. `file_sync (U_parent)`, then put `U_parent`'s times back.
+5. `file_sync (S)`: the directory has left `S` on disk before anything is
+   put into it.
+6. Set the directory's times again: moving it changed them.
+7. `file_sync (U_parent)`, then put `U_parent`'s times back.
 
 Worst M2 state: the old view. A crash between two directories leaves a
 shorter chain; the next copy-up continues.
@@ -494,7 +541,8 @@ One step, the commit. Worst M2 state: the old view (the unlink is lost).
 - Lower directory only: `dir_link (U_D, N, WH, excl)`.
 - Upper directory with no entry and nothing below: `dir_rmdir`.
 - Upper directory that holds only whiteouts or the marker, nothing below:
-  `dir_rename (U_D/N -> S/#k)`, the commit, then purge `S/#k`.
+  `dir_rename (U_D/N -> S/#k)`, the commit, `file_sync (U_D)`,
+  `file_sync (S)`, then purge `S/#k`.
 - Upper directory over a lower name (a merged directory, or an opaque one):
 
   1. Publish the guard `{(path of D, N)}` (written, synced, linked, `work`
@@ -524,7 +572,7 @@ Worst M2 state: the old view, or the new file with attributes the crash
 left undefined (nothing was in it yet).
 
 **6. mkdir.** In a free slot: `mkdir S/#k`, attributes,
-`dir_rename (S/#k -> U_D/N, excl)`. Over a whiteout:
+`dir_rename (S/#k -> U_D/N, excl)`, `file_sync (S)`. Over a whiteout:
 
 1. `mkdir S/#k`; attributes.
 2. Link the opaque marker inside `S/#k`; `file_sync (S/#k)`. The directory
@@ -534,7 +582,7 @@ left undefined (nothing was in it yet).
    whiteout back: old view.
 5. `dir_rename (S/#k -> U_D/N, excl)`. **Commit.** An empty opaque
    directory: what the whiteout hid stays hidden.
-6. `file_sync (U_D)`, `file_sync (S)`; remove the guard.
+6. `file_sync (S)`, `file_sync (U_D)`; remove the guard.
 
 Worst M2 state: the old view or the new view.
 
@@ -542,7 +590,8 @@ Worst M2 state: the old view or the new view.
 first by plan 1, outside `mut_lock`.
 
 - Nothing below the source name: one `dir_rename`, `excl` when the target
-  slot is free.
+  slot is free. Between two directories this is the rename a power loss
+  can tear (see the exception above).
 - The source name exists below, so it needs a whiteout. A rename would
   leave the slot empty and show the stale lower file; two links never do:
 
@@ -558,7 +607,8 @@ first by plan 1, outside `mut_lock`.
   tried once more; if that fails too the guard stays and the overlay stops
   taking writes until the next mount finishes the rename.
 
-Worst M2 state: the old view or the new view.
+Worst M2 state: the old view or the new view; for the one `dir_rename`
+between two directories, also both names, or the file gone.
 
 **8. Rename of a directory.** The source must be upper-only or opaque
 (`EXDEV` otherwise). In order, each step only if it applies:
@@ -584,6 +634,9 @@ unchanged: recovery rule 2 moves the directory if the target is free, rule
 3 covers the source name. Worst M2 state: the old view or the new view. If
 the upper filesystem refuses the rename during recovery, rule 3 still
 leaves no slot bare: the target stays removed and the source in place.
+If step 4 is between two directories and is torn, the directory has both
+names, or neither: then it is gone with what it held, and rule 3 covers
+the source name.
 
 **After a failed step.** Before the commit the executor undoes its renames,
 links and whiteout unlinks, newest first, and removes the guard; the client
@@ -598,8 +651,9 @@ directories moved out, nothing else) and `guard`. At mount, in order
 (`txn_mount`): lock the upper root and the work directory with a
 non-blocking exclusive `file_lock` held for the life of the mount; open or
 make `work/`; make and sync the shared whiteout; resolve the guard by the three
-rules above, syncing each change before the guard is unlinked; wipe `work/`; make
-and sync the marker. Then `txn_selftest` runs the primitives inside
+rules above, syncing each change before the guard is unlinked; wipe `work/`
+(neither the unlink nor the wipe if a guarded directory also has a name in
+`work/`: see "Staged directories"); make and sync the marker. Then `txn_selftest` runs the primitives inside
 `work/`. The wipe removes only whiteouts, markers and directories that
 become empty. A regular file in `work/` cannot be ours, so it is left and
 logged. Linux deletes everything there (research E10); this is stricter
@@ -836,7 +890,8 @@ brief.
 | Undo | renames and whiteout unlinks | also a link into a free slot; a step that fails after a link that replaced a file is tried once more instead | A replaced file cannot be put back, so the only way from there is forward, as recovery goes. |
 | Directory rename onto an empty directory | the rename replaces it | the target is moved to staging first whenever a later step can fail | Sketch wrong: the undo could not put a replaced directory back. Found by fault injection in the matrix. |
 | File rename with a lower source name | two links | a guard, two links with a sync of the target directory between them, a sync of the source directory | Under M2 the whiteout could survive and the new name not: the only name of the file lost. The guard turns "both names" after a crash into the new view. |
-| Directory copy-up | mkdir, attributes, rename | also a sync before the rename, the times set again after it, a sync of the parent | The attributes must be on disk before the name; moving a directory changes its times (**measured**: copied-up directories showed the copy time). |
+| Directory copy-up | mkdir, attributes, rename | also a sync before the rename, a sync of staging and the times set again after it, a sync of the parent | The attributes must be on disk before the name; moving a directory changes its times (**measured**: copied-up directories showed the copy time). |
+| M2 and renames | one rename is whole or missing | also modelled as two changes, one per directory; staging is synced after every rename out of it or into it; recovery leaves a staged directory alone that a guarded slot also names | Review finding A2a: ext2fs writes each directory on its own. With only the new name kept, the mount's wipe would have deleted the whiteouts of a live directory. |
 | Shared whiteout and marker | made at mount | made and synced at mount | A whiteout whose inode is not on disk is a dangling entry after a machine crash. |
 | Self-test | moves a directory into upper and back | stays inside the work directory | It changed the upper root's mtime at every mount (**measured**), and a crash would have left a directory in the merged view. |
 | Opaque on rename | when the target name exists below | when the target's parent is merged, or the name exists below | Missed: Linux M6 is about the parent (**measured** against the Linux upper). |

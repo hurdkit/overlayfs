@@ -87,8 +87,8 @@ struct mop
   int flag, val;
   int nbytes;
   char bytes[MBYTES_MAX];
-  /* A name change survives a machine crash once each directory it
-     touched was synced after it.  */
+  /* A name change survives a machine crash once its directory was
+     synced after it; of a rename, the part in each directory.  */
   bool dir_synced, dir2_synced;
 };
 
@@ -106,13 +106,13 @@ extern struct model model;
 extern struct mop model_log[MLOG_MAX];
 extern unsigned model_nlog;
 
-/* Fault injection: at the AT-th mutation after model_arm, MF_CRASH
-   jumps to model_crash_jmp, MF_FAIL makes that one call return EIO,
-   and MF_FAIL_FROM makes it and every later one return EIO.  */
+/* Fault injection: at the AT-th mutation or sync after model_arm,
+   MF_CRASH jumps to model_crash_jmp, MF_FAIL makes that one call return
+   EIO, and MF_FAIL_FROM makes it and every later one return EIO.  */
 enum model_fault { MF_NONE, MF_CRASH, MF_FAIL, MF_FAIL_FROM };
 extern jmp_buf model_crash_jmp;
 void model_arm (enum model_fault mode, unsigned at);
-unsigned model_mutations (void);        /* since model_arm */
+unsigned model_mutations (void);        /* and syncs, since model_arm */
 
 /* An empty model with layers 0..NLOWER, each an empty root, and a work
    directory beside the upper root.  */
@@ -135,7 +135,16 @@ void model_translator_died (void);
    name changes whose bit is set in DROP (bit i is the i-th change that
    was not durable) never happened, give undefined data and attributes
    to whatever was not synced, and drop the files with no name.
-   Returns the number of name changes that were not durable.  */
+   Returns the number of changes that were not durable.
+
+   A rename between two directories is modelled both ways a filesystem
+   may write it.  With model_torn_renames it is two changes, the name
+   leaving one directory and entering the other, each durable once its
+   own directory was synced; with one of them lost the object has both
+   names or neither (ext2fs writes each directory on its own).  Without,
+   it is one change, whole or missing, and durable once both
+   directories were synced (a filesystem with a journal).  */
+extern bool model_torn_renames;
 unsigned model_machine_died (const struct model *base, uint32_t drop);
 
 #endif /* OVL_LAYER_MODEL_H */

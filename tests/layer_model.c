@@ -32,6 +32,7 @@ struct model model;
 struct mop model_log[MLOG_MAX];
 unsigned model_nlog;
 jmp_buf model_crash_jmp;
+bool model_torn_renames;
 
 static enum model_fault fault_mode;
 static unsigned fault_at, mutations;
@@ -134,6 +135,54 @@ add_ent (struct mobj *dir, const char *name, int obj)
 
 /* ---- applying one mutation ---- */
 
+/* A rename is two directory writes: the name enters DIR2 and leaves
+   DIR.  A machine crash may keep either one alone when the directories
+   differ.  */
+enum rename_half { RH_WHOLE, RH_ENTER, RH_LEAVE };
+
+static error_t
+apply_rename (const struct mop *op, enum rename_half half)
+{
+  struct mobj *dir = &model.obj[op->dir], *to = &model.obj[op->dir2];
+  int from_at = find_ent (dir, op->name), to_at;
+
+  if (to->kind != MK_DIR)
+    return ENOTDIR;
+  if (from_at < 0)
+    return ENOENT;
+  if (half == RH_LEAVE)
+    {
+      del_ent (dir, from_at);
+      return 0;
+    }
+  int moved = dir->ent[from_at].obj;
+  to_at = find_ent (to, op->name2);
+  if (to_at >= 0)
+    {
+      struct mobj *old = &model.obj[to->ent[to_at].obj];
+      if (op->flag)
+	return EEXIST;
+      if (to->ent[to_at].obj == moved)
+	return 0;
+      if (model.obj[moved].kind == MK_DIR)
+	{
+	  if (old->kind != MK_DIR)
+	    return ENOTDIR;
+	  if (old->nent != 0)
+	    return ENOTEMPTY;
+	}
+      else if (old->kind == MK_DIR)
+	return EISDIR;
+      del_ent (to, to_at);
+      from_at = find_ent (dir, op->name);
+    }
+  model.obj[moved].nlink++;
+  if (half == RH_WHOLE)
+    del_ent (dir, from_at);
+  model.obj[moved].nlink--;
+  return add_ent (to, op->name2, moved);
+}
+
 static error_t
 apply (const struct mop *op)
 {
@@ -177,39 +226,7 @@ apply (const struct mop *op)
       return add_ent (dir, op->name, op->obj);
 
     case MO_RENAME:
-      {
-	struct mobj *to = &model.obj[op->dir2];
-	int from_at = find_ent (dir, op->name), to_at;
-	if (to->kind != MK_DIR)
-	  return ENOTDIR;
-	if (from_at < 0)
-	  return ENOENT;
-	int moved = dir->ent[from_at].obj;
-	to_at = find_ent (to, op->name2);
-	if (to_at >= 0)
-	  {
-	    struct mobj *old = &model.obj[to->ent[to_at].obj];
-	    if (op->flag)
-	      return EEXIST;
-	    if (to->ent[to_at].obj == moved)
-	      return 0;
-	    if (model.obj[moved].kind == MK_DIR)
-	      {
-		if (old->kind != MK_DIR)
-		  return ENOTDIR;
-		if (old->nent != 0)
-		  return ENOTEMPTY;
-	      }
-	    else if (old->kind == MK_DIR)
-	      return EISDIR;
-	    del_ent (to, to_at);
-	    from_at = find_ent (dir, op->name);
-	  }
-	model.obj[moved].nlink++;
-	del_ent (dir, from_at);
-	model.obj[moved].nlink--;
-	return add_ent (to, op->name2, moved);
-      }
+      return apply_rename (op, RH_WHOLE);
 
     case MO_UNLINK:
       at = find_ent (dir, op->name);
@@ -442,16 +459,27 @@ model_machine_died (const struct model *base, uint32_t drop)
   for (unsigned i = 0; i < model_nlog; i++)
     {
       const struct mop *op = &model_log[i];
-      if (is_name_change (op->type)
-	  && !(op->dir_synced && (op->dir2 < 0 || op->dir2_synced)))
+      bool keep = true, keep2 = true;
+
+      if (is_name_change (op->type) && !op->dir_synced)
+	keep = !(drop >> volatile_changes++ & 1);
+      if (op->type == MO_RENAME && op->dir2 != op->dir && model_torn_renames)
 	{
-	  bool dropped = drop >> volatile_changes & 1;
-	  volatile_changes++;
-	  if (dropped)
-	    continue;
+	  if (!op->dir2_synced)
+	    keep2 = !(drop >> volatile_changes++ & 1);
+	}
+      else
+	{
+	  /* Whole or missing, and durable once both directories are.  */
+	  if (op->type == MO_RENAME && op->dir_synced && !op->dir2_synced)
+	    keep = !(drop >> volatile_changes++ & 1);
+	  keep2 = keep;
 	}
       /* A change whose ground an earlier loss took away is lost too.  */
-      (void) apply (op);
+      if (keep && keep2)
+	(void) apply (op);
+      else if (keep || keep2)
+	(void) apply_rename (op, keep2 ? RH_ENTER : RH_LEAVE);
     }
   for (int i = 0; i < MOBJ_MAX; i++)
     {
@@ -589,8 +617,13 @@ error_t
 layer_sync (const struct layer_obj *obj, bool wait)
 {
   int i = OBJ (obj->handle);
+  /* A sync changes nothing in the layer, but what a machine crash keeps
+     differs before and after it, and it can fail.  */
+  error_t err = gate ();
   (void) wait;
   obj_of (obj);
+  if (err)
+    return err;
   model.obj[i].data_durable = model.obj[i].attr_durable = true;
   model.obj[i].kind_volatile = false;
   for (unsigned k = 0; k < model_nlog; k++)
