@@ -25,12 +25,15 @@
      open the slots: probe the layers, find the live child node;
      check the caller against the overlay's view;
      plan (pure; fails here with the operation's errno);
-     copy the directory chain up;
+     copy up what the plan needs: the file a link or a rename names,
+     then the directory chain;
      lock the nodes, run the plan, apply the node transitions exactly
      when the commit step succeeded, unlock;
      leave mut_lock.
 
-   Nothing here sends an RPC that changes a layer: txn_run does.  */
+   Nothing here sends an RPC that changes a layer: txn_run does.  A
+   copy-up changes a layer too, so it comes after every check: a call
+   that is refused leaves the layers as they were.  */
 
 #include "copyup.h"
 #include "open.h"
@@ -270,6 +273,108 @@ child_gone (struct mut *m, struct mslot *ms)
 
 enum one_op { ONE_UNLINK, ONE_RMDIR, ONE_MKDIR, ONE_CREATE, ONE_LINK };
 
+/* Linux's rule for hard links with fs.protected_hardlinks set, which
+   the distributions set: the owner of a file, and root, may link it;
+   anyone else only a regular file that he may read and write and that
+   is neither setuid nor setgid with group execute.  Without it a user
+   could pin another user's file under a name of his own, and here
+   could make the overlay copy up a file he cannot read.  */
+static error_t
+link_allowed (struct iouser *user, struct stat *st)
+{
+  if (fshelp_isowner (st, user) == 0)
+    return 0;
+  if (!S_ISREG (st->st_mode) || (st->st_mode & S_ISUID)
+      || (st->st_mode & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP)
+      || fshelp_access (st, S_IREAD, user)
+      || fshelp_access (st, S_IWRITE, user))
+    return EPERM;
+  return 0;
+}
+
+/* May USER give FILE another name?  No node lock held.  */
+static error_t
+link_source_ok (struct iouser *user, struct node *file)
+{
+  error_t err;
+
+  if (node_is_dir (file))
+    return EPERM;
+  node_lock (file);
+  /* A file that lost its last name cannot get a new one; only a
+     dir_mkfile node, which never had one, can.  */
+  if (file->nn->detached && !file->nn->fresh)
+    err = ENOENT;
+  else
+    err = node_refresh_stat (file);
+  /* A dir_mkfile node has no name yet and belongs to whoever made it,
+     which for a caller with no user id at all is not the caller.  */
+  if (!err && !file->nn->fresh)
+    err = link_allowed (user, &file->nn_stat);
+  node_unlock (file);
+  return err;
+}
+
+/* Every check of a single-slot operation, and its plan.  Changes no
+   layer.  Caller holds mut_lock and no node lock.  *NOTHING: the
+   operation is done without a change.  */
+static error_t
+one_check (enum one_op op, struct iouser *user, struct node *dir,
+	   const struct cname *cn, mode_t mode, struct node *file,
+	   bool replace, struct mslot *ms, struct plan *plan,
+	   struct new_attrs *attrs, bool *nothing)
+{
+  bool removes = op == ONE_UNLINK || op == ONE_RMDIR;
+  error_t err = 0;
+
+  /* A link over another name of the same file changes nothing.  */
+  *nothing = op == ONE_LINK && replace && ms->child == file;
+  if (*nothing)
+    return 0;
+
+  if (op == ONE_RMDIR)
+    err = mslot_dir_facts (ms);
+  if (!err)
+    switch (op)
+      {
+      case ONE_UNLINK:
+	err = plan_unlink (&ms->s, plan);
+	break;
+      case ONE_RMDIR:
+	err = plan_rmdir (&ms->s, plan);
+	break;
+      case ONE_MKDIR:
+	err = plan_mkdir (&ms->s, plan);
+	break;
+      case ONE_CREATE:
+	err = plan_create (&ms->s, false, false, plan);
+	break;
+      case ONE_LINK:
+	err = plan_create (&ms->s, true, replace, plan);
+	break;
+      }
+  /* "name/" where the operation makes or removes a non-directory.  */
+  if (!err && cn->dir_only && op != ONE_MKDIR && op != ONE_RMDIR)
+    err = ms->s.visible == V_NEGATIVE ? ENOENT : ENOTDIR;
+  /* Linux reports a name that exists before it judges the source.  */
+  if (!err && op == ONE_LINK)
+    err = link_source_ok (user, file);
+  /* The name's own answer (ENOENT, EEXIST, ENOTEMPTY) comes before the
+     permission check only where Linux has it so: a name that is there
+     is reported to a caller who may search the directory.  */
+  if (!err || err == EEXIST || err == ENOTEMPTY || err == EISDIR
+      || err == ENOTDIR)
+    {
+      error_t perr = dir_modify (user, dir,
+				 ms->s.visible != V_NEGATIVE
+				 && (removes || replace) ? &ms->s.st : NULL,
+				 mode, attrs);
+      if (perr && !(err == EEXIST && perr != ENOENT))
+	err = perr;
+    }
+  return err;
+}
+
 /* Run one single-slot operation.  No node lock held on entry or return.
    FILE is the object for ONE_LINK.  For ONE_CREATE, *MADE is the new
    node, referenced.  */
@@ -285,7 +390,7 @@ one_slot (enum one_op op, struct iouser *user, struct node *dir,
   struct txn_args args = { 0 };
   struct new_attrs attrs;
   struct plan plan;
-  bool committed = false, removes = op == ONE_UNLINK || op == ONE_RMDIR;
+  bool committed = false, nothing;
   struct node *held[3];
   error_t err;
 
@@ -295,59 +400,37 @@ one_slot (enum one_op op, struct iouser *user, struct node *dir,
   if (err)
     return err;
 
-  m = mut_enter (NULL);
-  err = copyup_writable ();
-  if (!err)
-    err = mslot_open (m, dir, name, &ms);
-  if (err)
+  for (;;)
     {
-      mut_exit (m, NULL);
-      return err;
-    }
+      m = mut_enter (NULL);
+      err = copyup_writable ();
+      if (!err)
+	err = mslot_open (m, dir, name, &ms);
+      if (err)
+	{
+	  mut_exit (m, NULL);
+	  return err;
+	}
+      err = one_check (op, user, dir, &cn, mode, file, replace, &ms, &plan,
+		       &attrs, &nothing);
+      if (err || nothing || op != ONE_LINK || node_upper (file))
+	break;
 
-  /* A link over another name of the same file changes nothing.  */
-  if (op == ONE_LINK && replace && ms.child == file)
+      /* A hard link is made in upper, so the file goes there first, with
+	 its data.  The copy takes mut_lock itself, and the checks run
+	 again on what is there afterwards.  */
+      mslot_close (&ms);
+      mut_exit (m, NULL);
+      node_lock (file);
+      err = copyup_ensure (file, COPYUP_DATA);
+      node_unlock (file);
+      if (err)
+	return err;
+    }
+  if (err || nothing)
     goto out;
 
-  if (op == ONE_RMDIR)
-    err = mslot_dir_facts (&ms);
-  if (!err)
-    switch (op)
-      {
-      case ONE_UNLINK:
-	err = plan_unlink (&ms.s, &plan);
-	break;
-      case ONE_RMDIR:
-	err = plan_rmdir (&ms.s, &plan);
-	break;
-      case ONE_MKDIR:
-	err = plan_mkdir (&ms.s, &plan);
-	break;
-      case ONE_CREATE:
-	err = plan_create (&ms.s, false, false, &plan);
-	break;
-      case ONE_LINK:
-	err = plan_create (&ms.s, true, replace, &plan);
-	break;
-      }
-  /* "name/" where the operation makes or removes a non-directory.  */
-  if (!err && cn.dir_only && op != ONE_MKDIR && op != ONE_RMDIR)
-    err = ms.s.visible == V_NEGATIVE ? ENOENT : ENOTDIR;
-  /* The name's own answer (ENOENT, EEXIST, ENOTEMPTY) comes before the
-     permission check only where Linux has it so: a name that is there
-     is reported to a caller who may search the directory.  */
-  if (!err || err == EEXIST || err == ENOTEMPTY || err == EISDIR
-      || err == ENOTDIR)
-    {
-      error_t perr = dir_modify (user, dir,
-				 ms.s.visible != V_NEGATIVE
-				 && (removes || replace) ? &ms.s.st : NULL,
-				 mode, &attrs);
-      if (perr && !(err == EEXIST && perr != ENOENT))
-	err = perr;
-    }
-  if (!err)
-    err = copyup_ensure_dir (m, dir);
+  err = copyup_ensure_dir (m, dir);
   if (!err && plan_has_guard (&plan))
     err = mslot_path (m, &ms);
   if (err)
@@ -363,8 +446,7 @@ one_slot (enum one_op op, struct iouser *user, struct node *dir,
   mut_lock_nodes (m, held, 3);
   if (op == ONE_LINK)
     {
-      /* A file that lost its last name cannot get a new one; only a
-	 dir_mkfile node, which never had one, can.  */
+      /* Checked before, and again now that the node is locked.  */
       if (file->nn->detached && !file->nn->fresh)
 	err = ENOENT;
       args.src_obj = node_upper (file);
@@ -463,68 +545,11 @@ netfs_attempt_mkdir (struct iouser *user, struct node *dir, const char *name,
   return locked_dir_op (ONE_MKDIR, user, dir, name, mode);
 }
 
-/* Linux's rule for hard links with fs.protected_hardlinks set, which
-   the distributions set: the owner of a file, and root, may link it;
-   anyone else only a regular file that he may read and write and that
-   is neither setuid nor setgid with group execute.  Without it a user
-   could pin another user's file under a name of his own, and here
-   could make the overlay copy up a file he cannot read.  */
-static error_t
-link_allowed (struct iouser *user, struct stat *st)
-{
-  if (fshelp_isowner (st, user) == 0)
-    return 0;
-  if (!S_ISREG (st->st_mode) || (st->st_mode & S_ISUID)
-      || (st->st_mode & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP)
-      || fshelp_access (st, S_IREAD, user)
-      || fshelp_access (st, S_IWRITE, user))
-    return EPERM;
-  return 0;
-}
-
 /* libnetfs enters with nothing locked.  */
 error_t
 netfs_attempt_link (struct iouser *user, struct node *dir, struct node *file,
 		    const char *name, int excl)
 {
-  struct cname cn;
-  error_t err = copyup_writable ();
-
-  if (!err && node_is_dir (file))
-    err = EPERM;
-  /* Before the copy-up: a name that cannot be linked must not move a
-     file into upper.  */
-  if (!err)
-    err = name_take (name, &cn);
-  if (err)
-    return err;
-
-  /* A hard link is made in upper, so the file goes there first, with
-     its data.  */
-  node_lock (file);
-  err = node_refresh_stat (file);
-  /* A dir_mkfile node has no name yet and belongs to whoever made it,
-     which for a caller with no user id at all is not the caller.  */
-  if (!err && !file->nn->fresh)
-    err = link_allowed (user, &file->nn_stat);
-  if (!err)
-    err = copyup_ensure (file, COPYUP_DATA);
-  node_unlock (file);
-  if (err == EPERM && excl)
-    {
-      /* Linux reports a name that exists before it judges the source.  */
-      struct node *there;
-      pthread_mutex_lock (&dir->lock);
-      if (netfs_attempt_lookup (user, dir, cn.s, &there) == 0)
-	{
-	  node_lock_adopt ();
-	  node_unlock (there);
-	  node_rele (there);
-	  err = EEXIST;
-	}
-    }
-  if (err)
-    return err;
   return one_slot (ONE_LINK, user, dir, name, 0, file, !excl, NULL);
 }
 
@@ -573,6 +598,59 @@ netfs_attempt_mkfile (struct iouser *user, struct node *dir, mode_t mode,
 
 #define RENAME_RETRIES 8
 
+/* Every check of a rename, and its plan.  Changes no layer.  Caller
+   holds mut_lock and no node lock.  *NOTHING: the rename is done
+   without a change.  */
+static error_t
+rename_check (struct iouser *user, struct mut *m, struct node *fromdir,
+	      struct node *todir, struct node *src, struct mslot *from,
+	      struct mslot *to, bool dir_only, bool excl, struct plan *plan,
+	      bool *nothing)
+{
+  error_t err;
+
+  *nothing = false;
+  if (from->s.visible == V_NEGATIVE)
+    return ENOENT;
+  if (from->child != src)
+    return ESTALE;
+  err = dir_modify (user, fromdir, &from->s.st, 0, NULL);
+  if (!err)
+    err = dir_modify (user, todir,
+		      to->s.visible != V_NEGATIVE ? &to->s.st : NULL, 0, NULL);
+  /* "name/" for a file.  */
+  if (!err && dir_only && !node_is_dir (src))
+    err = ENOTDIR;
+  if (err)
+    return err;
+
+  /* Onto itself, or onto another name of the same file: nothing to do,
+     and nothing is removed.  */
+  if (to->child == src)
+    {
+      *nothing = true;
+      return excl ? EEXIST : 0;
+    }
+
+  if (node_is_dir (src))
+    {
+      if (node_is_within (m, todir, src))
+	err = EINVAL;
+      /* Moving a directory rewrites its "..".  */
+      else if (todir != fromdir)
+	{
+	  node_lock (src);
+	  err = fshelp_access (&src->nn_stat, S_IWRITE, user);
+	  node_unlock (src);
+	}
+    }
+  if (!err)
+    err = mslot_dir_facts (to);
+  if (!err)
+    err = plan_rename (&from->s, &to->s, excl, plan);
+  return err;
+}
+
 /* libnetfs enters with nothing locked.  */
 error_t
 netfs_attempt_rename (struct iouser *user, struct node *fromdir,
@@ -586,7 +664,7 @@ netfs_attempt_rename (struct iouser *user, struct node *fromdir,
   struct txn_args args = { 0 };
   struct plan plan;
   struct mut *m;
-  bool committed = false;
+  bool committed = false, nothing, copy;
   error_t err;
 
   err = copyup_writable ();
@@ -599,23 +677,15 @@ netfs_attempt_rename (struct iouser *user, struct node *fromdir,
 
   for (unsigned try = 0;; try++)
     {
-      /* The source needs a node: a lower file is copied up before
-	 mut_lock is taken, and a directory must be checked against the
-	 target's ancestors.  The lookup also checks search permission.  */
+      /* The source needs a node: a directory must be checked against
+	 the target's ancestors, and a lower file is copied up outside
+	 mut_lock.  The lookup also checks search permission.  */
       pthread_mutex_lock (&fromdir->lock);
       err = netfs_attempt_lookup (user, fromdir, fromname, &src);
       if (err)
 	return err;
       node_lock_adopt ();
-      if (!node_is_dir (src))
-	err = cfrom.dir_only || cto.dir_only ? ENOTDIR
-	  : copyup_ensure (src, COPYUP_DATA);
       node_unlock (src);
-      if (err)
-	{
-	  node_rele (src);
-	  return err;
-	}
 
       m = mut_enter (NULL);
       err = copyup_writable ();
@@ -635,54 +705,37 @@ netfs_attempt_rename (struct iouser *user, struct node *fromdir,
 	}
       /* Someone renamed or replaced the source between the lookup and
 	 mut_lock: look again.  */
+      copy = false;
       if (from.child == src || from.s.visible == V_NEGATIVE
-	  || try == RENAME_RETRIES)
-	break;
+	  || try >= RENAME_RETRIES)
+	{
+	  err = rename_check (user, m, fromdir, todir, src, &from, &to,
+			      cfrom.dir_only || cto.dir_only, excl, &plan,
+			      &nothing);
+	  if (err || nothing || node_is_dir (src) || node_upper (src))
+	    break;
+	  copy = true;
+	}
       mslot_close (&from);
       mslot_close (&to);
       mut_exit (m, NULL);
-      node_rele (src);
-    }
-
-  if (from.s.visible == V_NEGATIVE)
-    err = ENOENT;
-  else if (from.child != src)
-    err = ESTALE;
-  if (!err)
-    err = dir_modify (user, fromdir, &from.s.st, 0, NULL);
-  if (!err)
-    err = dir_modify (user, todir,
-		      to.s.visible != V_NEGATIVE ? &to.s.st : NULL, 0, NULL);
-  if (err)
-    goto out;
-
-  /* Onto itself, or onto another name of the same file: nothing to do,
-     and nothing is removed.  */
-  if (to.child == src)
-    {
-      if (excl)
-	err = EEXIST;
-      goto out;
-    }
-
-  if (node_is_dir (src))
-    {
-      if (node_is_within (m, todir, src))
-	err = EINVAL;
-      /* Moving a directory rewrites its "..".  */
-      else if (todir != fromdir)
+      /* A rename is made in upper, so the file goes there first, with
+	 its data.  The copy takes mut_lock itself, and the checks run
+	 again on what is there afterwards.  */
+      if (copy)
 	{
 	  node_lock (src);
-	  err = fshelp_access (&src->nn_stat, S_IWRITE, user);
+	  err = copyup_ensure (src, COPYUP_DATA);
 	  node_unlock (src);
 	}
+      node_rele (src);
+      if (err)
+	return err;
     }
-  if (!err)
-    err = mslot_dir_facts (&to);
-  if (!err)
-    err = plan_rename (&from.s, &to.s, excl, &plan);
-  if (!err)
-    err = copyup_ensure_dir (m, fromdir);
+  if (err || nothing)
+    goto out;
+
+  err = copyup_ensure_dir (m, fromdir);
   if (!err)
     err = copyup_ensure_dir (m, todir);
   if (!err && plan_has_guard (&plan))

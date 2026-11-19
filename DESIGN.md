@@ -611,7 +611,8 @@ left undefined (nothing was in it yet).
 Worst M2 state: the old view or the new view.
 
 **7. Rename of a non-directory** (`D1/a` to `D2/b`). The file is copied up
-first by plan 1, outside `mut_lock`.
+first by plan 1, outside `mut_lock`, once every check of the rename has
+passed (question I).
 
 - Nothing below the source name: one `dir_rename`, `excl` when the target
   slot is free. Between two directories this is the rename a power loss
@@ -768,6 +769,51 @@ is the only writer of node layer state.
    counters of the RPCs sent to layers, printed at exit.
 8. **Two builds that are wrong on purpose**, to see the guest test fail:
    `overlayfs-red-nocopyup.static` and `overlayfs-red-nowhiteout.static`.
+
+### I. Checks come before changes
+
+No call changes a layer before every name check and every permission
+check of that call has passed. A copy-up counts as a change: a refused
+call must not move a file into upper, where it would use space and pin
+the lower version. `mutate.c` keeps the checks of a name operation in two
+functions that send nothing that writes, `one_check` and `rename_check`;
+`io.c` has `owner_ok`. Each caller copies up only after its check
+function returned 0.
+
+`link` and `rename` copy a lower file up outside `mut_lock`, because the
+data copy is long. They run the checks under `mut_lock`, leave it, copy
+the file up, and start again; the second round finds the file in upper.
+A check that fails only in the second round, because someone changed the
+directory in between, leaves the copy in upper. The caller passed every
+check when the copy was made.
+
+| Entry point | Checks, in order | First layer change | The checks come first because |
+|---|---|---|---|
+| create (`netfs_attempt_create_file`) | writable mount; the name is one component and not the marker's; the name is free; search and write permission on the directory | the directory chain is copied up (`copyup_ensure_dir`) | `one_slot` calls `one_check` and stops on its error before `copyup_ensure_dir` |
+| mkdir (`netfs_attempt_mkdir`) | as create | as create | as create |
+| unlink (`netfs_attempt_unlink`) | writable mount; the name; the name is there and is not a directory; search and write permission on the directory, the sticky bit against the object | as create | as create |
+| rmdir (`netfs_attempt_rmdir`) | as unlink, with: is a directory, and its merged listing is empty | as create | as create; the emptiness test reads directories only |
+| mkfile (`netfs_attempt_mkfile`), the first step of symlink, mknod, mkfifo and bind | writable mount; search and write permission on the directory | an unnamed file in the staging directory (`layer_mkfile`) | `dir_modify` is the call before it |
+| link (`netfs_attempt_link`) | writable mount; the name; the name is free (unless the link replaces); `name/` names nothing; the file is not a directory, still has a name or never had one, and the caller may link it (`link_allowed`); search and write permission on the directory | the file is copied up (`copyup_ensure`), then the directory chain | `one_slot` copies the file up only after `one_check` returned 0 |
+| rename (`netfs_attempt_rename`) | writable mount; both names; search permission on the source directory and the source is there (the lookup); permission on both directories, the sticky bit against the source and the target; `name/` for a file; the same file under both names; a directory into itself; write permission on a directory that moves; the kinds of source and target, `excl`, a merged source directory, a target that is not empty | the source file is copied up, then both directory chains | the loop copies up only after `rename_check` returned 0 |
+| chmod (`netfs_attempt_chmod`) | a type change is one the overlay knows; writable mount; the caller owns the object | the object is copied up | `own_and_copy_up` calls `owner_ok` first |
+| chown (`netfs_attempt_chown`) | writable mount; the caller owns the object; only root gives it away or into a group he is not in | the object is copied up | `owner_ok` and the give-away test come before `copy_up_for` |
+| utimes, chauthor, chflags | chflags: no high bit; writable mount; the caller owns the object | the object is copied up | `own_and_copy_up` |
+| set_translator, passive (`netfs_set_translator`, `netfs_attempt_mksymlink`, `netfs_attempt_mkdev`) | libnetfs: `FS_TRANS_EXCL` against a record that is there; the target's length, no 0:0 character device; writable mount; the caller owns the object | the object is copied up; for the node of a symlink or mknod, which is in upper already, the record itself | `own_and_copy_up` |
+| open for write, open with `O_TRUNC` (`netfs_check_open_permissions`) | the type takes writes; read, write and execute permission as the open asks; write permission for `O_TRUNC` | the file is copied up, without its data for `O_TRUNC` | the function returns the error before `copyup_ensure` |
+| truncate (`netfs_S_file_set_size`) | writable mount; the port was opened for writing, or is the one an `O_TRUNC` open was granted; a regular file | the file is copied up if it is not in upper yet; else the size is set | `netfs_S_file_set_size` and `set_size` return the error before `copyup_ensure` |
+| write, writable mapping (`netfs_attempt_write`, `netfs_S_io_map`) | libnetfs: the port was opened for writing; a regular file | as truncate | the port's open mode was checked by the open |
+
+What comes after the first change is only what a layer answers: no
+space, a quota, an I/O error, or a slot that is not what the probe saw
+(`ESTALE`).
+
+**Measured** in the guest: uid 1000 makes 45 calls that must be refused,
+at least one for every row, and after each the upper and work trees are
+compared with a manifest of names, types, sizes, modes, owners and link
+counts. No call changes it. On the commit before this rule nine did: a
+refused link or rename left the source file in upper, and so did a chown
+by the owner to another user.
 
 ## Stage split
 
@@ -939,7 +985,7 @@ brief.
 | `layer_set_size` | `struct upper_obj *` | a `layer_io` with `O_WRITE` | libdiskfs refuses `file_set_size` on a port without `O_WRITE`. |
 | `layer_lock_exclusive` | "a `file_lock` on work" | a second port opened with `O_READ`, on the upper root and on work | `file_lock` refuses a port with no access mode; the brief asks that the same upper is refused too. |
 | Client names | checked for length and the marker's name | one component after trailing slashes are removed, in `mutate.c`; and again before every RPC in `layer_hurd.c` | Review finding B1. |
-| `link` | the directory's permissions only | also Linux's `protected_hardlinks` rule on the file, before the copy-up | Review finding B2: a user could make the overlay copy up a file he cannot read. |
+| `link` | the directory's permissions only | also Linux's `protected_hardlinks` rule on the file; every check comes before the copy-up (question I) | Review findings B2 and C3: a user could make the overlay copy up a file he cannot read. |
 | Emptiness test | the readdir snapshot | the same walk, stopped at the first visible entry (`open_dir_empty`) | Review finding A1: the whole listing was built under `mut_lock`. |
 | Fault gate | counts from the start | counts from the end of the mount (`layer_fault_arm`) | `N` must count the client's mutations, or `exit:1` would kill the mount. |
 | `stat_seq` (review finding 1) | per node, read in `node_get` | a global change counter read before the first probe; a node records its value | The reviewed fix still lost a change made between the probe and `node_get`. |

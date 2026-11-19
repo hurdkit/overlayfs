@@ -406,13 +406,13 @@ netfs_S_ifsock_getsockaddr (struct protid *user, mach_port_t *address)
 /* ---- changing one object ----
 
    libnetfs enters each of these with NP locked and checks nothing about
-   the caller.  Each copies the object up first; copyup_ensure unlocks
-   NP on the way, so the lock count is adopted.  */
+   the caller.  Each checks the caller and the request, then copies the
+   object up; copyup_ensure unlocks NP on the way, so the lock count is
+   adopted.  */
 
-/* Check ownership against a fresh stat, then make sure NP is in upper.
-   *UP is its upper object.  */
+/* Is CRED the owner, by a fresh stat?  */
 static error_t
-own_and_copy_up (struct iouser *cred, struct node *np, struct upper_obj **up)
+owner_ok (struct iouser *cred, struct node *np)
 {
   error_t err = copyup_writable ();
 
@@ -420,10 +420,27 @@ own_and_copy_up (struct iouser *cred, struct node *np, struct upper_obj **up)
     err = node_refresh_stat (np);
   if (!err)
     err = fshelp_isowner (&np->nn_stat, cred);
-  if (!err)
-    err = copyup_ensure (np, COPYUP_DATA);
+  return err;
+}
+
+/* Make sure NP is in upper.  *UP is its upper object.  */
+static error_t
+copy_up_for (struct node *np, struct upper_obj **up)
+{
+  error_t err = copyup_ensure (np, COPYUP_DATA);
   if (!err)
     *up = node_upper (np);
+  return err;
+}
+
+/* The owner check, then the copy-up.  A caller with a check of its own
+   makes it in between.  */
+static error_t
+own_and_copy_up (struct iouser *cred, struct node *np, struct upper_obj **up)
+{
+  error_t err = owner_ok (cred, np);
+  if (!err)
+    err = copy_up_for (np, up);
   return err;
 }
 
@@ -461,7 +478,7 @@ netfs_attempt_chown (struct iouser *cred, struct node *np, uid_t uid,
   error_t err;
 
   node_lock_adopt ();
-  err = own_and_copy_up (cred, np, &up);
+  err = owner_ok (cred, np);
   if (!err)
     {
       if (uid == (uid_t) -1)
@@ -475,6 +492,8 @@ netfs_attempt_chown (struct iouser *cred, struct node *np, uid_t uid,
 		  && !idvec_contains (cred->gids, gid))))
 	err = EPERM;
     }
+  if (!err)
+    err = copy_up_for (np, &up);
   if (!err)
     {
       node_changed (np);
