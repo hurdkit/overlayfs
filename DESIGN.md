@@ -400,7 +400,11 @@ and what the overlay takes.
   sends `file_set_size (0)` on a port that may lack `O_WRITE`. The open that
   libnetfs makes next on the same thread gets a one-time grant for that
   call (`open_grant_truncate`); any other `file_set_size` on a port without
-  `O_WRITE` is `EINVAL`.
+  `O_WRITE` is `EINVAL`. The grant waits on the thread, and libnetfs
+  allocates before it makes the open. So that a grant whose open was never
+  made cannot reach the open of a later request, `main.c` supplies
+  `netfs_demuxer` (libnetfs's, plus one line) and every request starts
+  with no grant (review finding A4).
 - Per-open state is in a side table keyed by the peropen pointer, because
   `struct peropen` has no user field (`hurd/libnetfs/netfs.h:50-68`). It is
   created on first use and freed by `netfs_peropen_destroy_hook`.
@@ -700,6 +704,8 @@ and runs it again.
 | Lower inside the mount point, or the mount point itself | Works. `main.c` resolves every layer path before `netfs_startup`, so the path reaches the directory under the mount point (caps section 8), not this translator. **Guess:** with a passive translator record, a layer path through the mount point blocks the first lookup. |
 | A lower that is another overlay | It is a filesystem like any other. Its inode numbers already carry its own tag in the low bits; ours shifts them by `S` again, which is why the tag is not a fixed top byte. Its whiteouts are invisible to us because it hides them. |
 | A directory linked twice or into itself | See question C. |
+| A client name that is not one component | libnetfs passes the names of `dir_mkdir`, `dir_rmdir`, `dir_unlink`, `dir_link` and `dir_rename` on as sent, and a raw RPC can carry `a/b` or `../x`. `mutate.c` takes trailing slashes off, as a libc leaves them on, and refuses the rest with `EINVAL` (`name_take`); `layer_hurd.c` refuses to send a layer any name that is empty, `.`, `..` or holds a `/`. A layer would resolve such a name itself, with the overlay's authority (review finding B1, **measured**: one such `dir_mkdir` by an unprivileged user stopped the overlay). |
+| A guard record that is not the overlay's | Refused at mount with a message. The decoder accepts no path component that is empty, `.` or `..`, so recovery cannot be led out of upper (**measured** with 31 hand-made records). |
 | A dirent with a bad length or a `/` in the name | `EIO` from `layer_readdir`. An entry with inode 0 is skipped, as glibc's `readdir` skips it. A directory of more than 2^24 records is `EIO`, so a layer that repeats itself forever ends. |
 | A symlink that claims more than 4096 bytes, an object with inode 0 or an unknown file type | `EIO` at `layer_hurd.c`. The symlink cap also bounds what libnetfs's lookup copies without a check. |
 | Two overlays on one upper or work directory | The second fails at mount on the `file_lock` of the upper root or of the work directory (Linux only warns, research E6). A translator that dies releases both locks. |
@@ -932,6 +938,9 @@ brief.
 | `layer_copy_data` | two `layer_io` | a lower object and an upper object | It opens its own ports; nothing else needs them. |
 | `layer_set_size` | `struct upper_obj *` | a `layer_io` with `O_WRITE` | libdiskfs refuses `file_set_size` on a port without `O_WRITE`. |
 | `layer_lock_exclusive` | "a `file_lock` on work" | a second port opened with `O_READ`, on the upper root and on work | `file_lock` refuses a port with no access mode; the brief asks that the same upper is refused too. |
+| Client names | checked for length and the marker's name | one component after trailing slashes are removed, in `mutate.c`; and again before every RPC in `layer_hurd.c` | Review finding B1. |
+| `link` | the directory's permissions only | also Linux's `protected_hardlinks` rule on the file, before the copy-up | Review finding B2: a user could make the overlay copy up a file he cannot read. |
+| Emptiness test | the readdir snapshot | the same walk, stopped at the first visible entry (`open_dir_empty`) | Review finding A1: the whole listing was built under `mut_lock`. |
 | Fault gate | counts from the start | counts from the end of the mount (`layer_fault_arm`) | `N` must count the client's mutations, or `exit:1` would kill the mount. |
 | `stat_seq` (review finding 1) | per node, read in `node_get` | a global change counter read before the first probe; a node records its value | The reviewed fix still lost a change made between the probe and `node_get`. |
 | Node lock order (review finding 4) | by walking parents | by walking parents, and never waiting with a node lock held | A shadow root that a rename moved is no longer an ancestor of its node; no fixed order survives that. |
