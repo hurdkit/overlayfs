@@ -326,9 +326,11 @@ link_source_ok (struct iouser *user, struct node *file)
     err = ENOENT;
   else
     err = node_refresh_stat (file);
-  /* A dir_mkfile node has no name yet and belongs to whoever made it,
-     which for a caller with no user id at all is not the caller.  */
-  if (!err && !file->nn->fresh)
+  /* A caller with no user id at all owns nothing, not even the
+     dir_mkfile node he has just made, and must still be able to give
+     it its name.  Anyone else is held to the rule for such a node too:
+     the port of another user's unnamed file is not a right to name it.  */
+  if (!err && !(file->nn->fresh && user->uids->num == 0))
     err = link_allowed (user, &file->nn_stat);
   node_unlock (file);
   return err;
