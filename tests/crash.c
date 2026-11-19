@@ -1375,6 +1375,30 @@ test_guard_record (void)
 	fail ("the name '%s' is accepted", bad[i]);
     }
 
+  static const char *const bad_path[] = { "..", "../x", "a/..", "a/../b", ".",
+					  "a/./b", "/a", "a//b", "a/" };
+  strcpy (in[0].name, "n");
+  for (unsigned i = 0; i < sizeof bad_path / sizeof *bad_path; i++)
+    {
+      strcpy (in[0].path, bad_path[i]);
+      len = guard_encode (GUARD_SRC, in, buf, sizeof buf);
+      if (len && guard_decode (buf, len, &flags, back, &n) == 0)
+	fail ("the path '%s' is accepted", bad_path[i]);
+    }
+  memset (in[0].path, 'x', OVL_NAME_MAX + 1);
+  in[0].path[OVL_NAME_MAX + 1] = '\0';
+  len = guard_encode (GUARD_SRC, in, buf, sizeof buf);
+  if (len && guard_decode (buf, len, &flags, back, &n) == 0)
+    fail ("a path component of %d bytes is accepted", OVL_NAME_MAX + 1);
+  static const char *const good_path[] = { "", "a", "a/b", "...", "a/..b/c" };
+  for (unsigned i = 0; i < sizeof good_path / sizeof *good_path; i++)
+    {
+      strcpy (in[0].path, good_path[i]);
+      len = guard_encode (GUARD_SRC, in, buf, sizeof buf);
+      if (!len || guard_decode (buf, len, &flags, back, &n))
+	fail ("the path '%s' is refused", good_path[i]);
+    }
+
   if (recover_decide (true, US_ABSENT) != GA_LINK_WHITEOUT
       || recover_decide (false, US_ABSENT) != GA_NOTHING
       || recover_decide (true, US_WHITEOUT) != GA_NOTHING

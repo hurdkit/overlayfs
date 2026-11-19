@@ -511,6 +511,17 @@ staged_twice (struct txn_env *env, const struct guarded *g,
   return 0;
 }
 
+/* The record is not one this code wrote.  Recovery does not guess what
+   it meant, and a mount without recovery could show deleted names, so
+   the mount is refused.  */
+static void
+guard_refused (void (*log) (const char *msg, const char *name))
+{
+  if (log)
+    log ("is not a record this overlay wrote: not mounting.  If no "
+	 "operation was interrupted, remove it", "../" OVL_GUARD_NAME);
+}
+
 /* *STUCK: the record stays and the staging directory must not be
    wiped.  */
 static error_t
@@ -535,13 +546,19 @@ guard_resolve (struct mut *m, struct txn_env *env, const struct names *staged,
     {
       if (p.kind != PR_WHITEOUT)
 	layer_put (&p.obj);
+      guard_refused (log);
       return EIO;
     }
 
   len = p.st.size;
   slots = calloc (2, sizeof *slots);
   buf = malloc (GUARD_FILE_MAX);
-  err = !slots || !buf ? ENOMEM : len > GUARD_FILE_MAX ? EIO : 0;
+  err = !slots || !buf ? ENOMEM : 0;
+  if (!err && len > GUARD_FILE_MAX)
+    {
+      guard_refused (log);
+      err = EIO;
+    }
   if (!err)
     err = layer_io_open (&p.obj, O_READ, &io);
   for (size_t at = 0, got; !err && at < len; at += got)
@@ -553,8 +570,11 @@ guard_resolve (struct mut *m, struct txn_env *env, const struct names *staged,
     }
   layer_io_close (&io);
   layer_put (&p.obj);
-  if (!err)
-    err = guard_decode (buf, len, &flags, slots, &n);
+  if (!err && guard_decode (buf, len, &flags, slots, &n))
+    {
+      guard_refused (log);
+      err = EIO;
+    }
   for (unsigned i = 0; !err && i < n; i++)
     err = guarded_look (env, &slots[i], &g[i]);
   for (unsigned i = 0; !err && i < n && !*stuck; i++)

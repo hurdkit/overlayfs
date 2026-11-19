@@ -365,7 +365,10 @@ enum guard_action recover_decide (bool dir_exists, enum upper_slot slot);
 
 /* The guard record.  Pure; the parser treats the bytes as hostile.
    FLAGS with GUARD_RENAME has two slots, source then target; without
-   it one slot.  */
+   it one slot.  guard_decode accepts only what guard_encode writes for
+   a slot inside upper: a path of components with no "." or ".." among
+   them, and a name that is one component and not the marker's.  A
+   record it refuses stops the mount, with a message.  */
 struct guard_slot { char path[TXN_PATH_MAX]; char name[OVL_NAME_MAX + 1]; };
 size_t guard_encode (unsigned flags, const struct guard_slot *slots,
 		     char *buf, size_t size);

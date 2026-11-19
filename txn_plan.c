@@ -469,6 +469,25 @@ get_string (const char *buf, size_t len, size_t *pos, char *out, size_t max)
   return true;
 }
 
+/* A directory below the upper root as the shell records it: components
+   separated by one '/', none of them empty, "." or "..".  Recovery
+   walks it from the upper root, so it must not be able to leave.  */
+static bool
+guard_path_ok (const char *path)
+{
+  while (*path)
+    {
+      size_t len = strcspn (path, "/");
+      if (len == 0 || len > OVL_NAME_MAX
+	  || (path[0] == '.' && (len == 1 || (len == 2 && path[1] == '.'))))
+	return false;
+      path += len;
+      if (*path == '/' && *++path == '\0')
+	return false;
+    }
+  return true;
+}
+
 error_t
 guard_decode (const char *buf, size_t len, unsigned *flags,
 	      struct guard_slot *slots, unsigned *n)
@@ -488,6 +507,8 @@ guard_decode (const char *buf, size_t len, unsigned *flags,
 			  sizeof slots[i].name))
 	return EIO;
       size_t namelen = strlen (slots[i].name);
+      if (!guard_path_ok (slots[i].path))
+	return EIO;
       if (namelen == 0 || strchr (slots[i].name, '/')
 	  || merge_name_reserved (slots[i].name, namelen)
 	  || strcmp (slots[i].name, ".") == 0

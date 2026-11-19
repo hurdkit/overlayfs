@@ -491,6 +491,17 @@ operations had changed: after `mv a b` over a lower `a` and a later
 the state that exists and applies three rules in order, each of which
 leaves a state in which it does nothing:
 
+The record is read as hostile bytes. Recovery walks each path from the
+upper root one component at a time, and the decoder refuses a path with an
+empty component, `.` or `..`, and a name that is not one component, so no
+record can name a slot outside upper; `layer_hurd.c` would refuse to send
+such a component as well. A record that does not decode stops the mount
+with a message that names it: recovery does not guess, and a mount without
+recovery could show deleted names. The most a well-formed record can do is
+what the three rules say, to the slots it names: a whiteout in an absent
+slot, a whiteout in place of the first of two links to one file, a
+directory moved to a free name.
+
 1. rename, and both slots name one upper inode: link a whiteout over the
    first. The rename of a file is finished.
 2. rename, the first slot is a directory and the second is free: rename it.
