@@ -131,22 +131,19 @@ count_entry (void *ctx, const struct layer_dirent *ent)
 }
 
 /* For a visible directory: is its merged listing empty, and does its
-   upper directory hold nothing at all.  The listing is the one readdir
-   serves, so rmdir and ls agree.  */
+   upper directory hold nothing at all.  This runs under mut_lock, so it
+   must not read more of a large directory than the answer needs.  */
 static error_t
 mslot_dir_facts (struct mslot *ms)
 {
-  struct dirsnap *snap;
   struct layer_io io;
   error_t err;
 
   if (ms->s.visible != V_DIR)
     return 0;
-  err = open_build_snapshot (ms->s.objs, ms->s.nobjs, &snap);
+  err = open_dir_empty (ms->s.objs, ms->s.nobjs, &ms->s.dir_empty);
   if (err)
     return err;
-  ms->s.dir_empty = dirsnap_count (snap) == 0;
-  dirsnap_free (snap);
 
   if (!ms->s.top_is_upper)
     return 0;

@@ -75,10 +75,16 @@ error_t open_state (struct peropen *po, struct ovl_open **st);
 
 /* The merged listing of a directory made of the N layer directories
    LAYERS, top first, sealed.  The caller holds no node lock; a slow
-   layer then blocks only this call.  Readdir and the emptiness test of
-   rmdir and rename share it, so they agree on what is visible.  */
+   layer then blocks only this call.  */
 error_t open_build_snapshot (const struct layer_obj *layers, unsigned n,
 			     struct dirsnap **snap);
+
+/* Whether that listing would be empty, for rmdir and for rename onto a
+   directory.  It reads the layers in the same order by the same rules
+   and stops at the first entry that is visible, so a directory that is
+   not empty costs its whiteouts and one more entry.  */
+error_t open_dir_empty (const struct layer_obj *layers, unsigned n,
+			bool *empty);
 
 /* Copy the layer directories of locked directory NP, each with its own
    reference, for open_build_snapshot.  Free with open_put_layers.  */

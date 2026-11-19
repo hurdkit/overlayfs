@@ -542,7 +542,10 @@ shorter chain; the next copy-up continues.
 
 One step, the commit. Worst M2 state: the old view (the unlink is lost).
 
-**4. rmdir.** The merged listing was checked empty under `mut_lock`.
+**4. rmdir.** The merged listing was checked empty under `mut_lock`, by
+the walk that builds a listing, stopped at the first visible entry
+(`open_dir_empty`): a directory that is not empty costs its whiteouts and
+one more entry, not its size.
 
 - Lower directory only: `dir_link (U_D, N, WH, excl)`.
 - Upper directory with no entry and nothing below: `dir_rmdir`.
@@ -971,8 +974,12 @@ What each library default or callback does.
   ordinary visible file, unless it is exactly `.wh..wh..opq`.
 - Is 256 MiB the right snapshot budget for a 2 GiB guest?
 - All name mutations are serial, and the emptiness check of rmdir and
-  rename lists the directory under `mut_lock`. A huge directory or a slow
-  upper stalls every other mutation for that long.
+  rename reads the directory under `mut_lock`. It stops at the first
+  visible entry (**measured**: rmdir of a directory with 20,000 lower
+  entries answered `ENOTEMPTY` in 0.27 s and held another directory's
+  create for up to 0.5 s; now 1 ms and 3 ms). A directory that is empty
+  because it holds many whiteouts is still read whole, and a layer that
+  does not answer still stalls every other mutation.
 - The node-lock rules were run on a uniprocessor guest kernel only.
 - A thread waiting for another thread's copy-up of the same file cannot be
   cancelled.

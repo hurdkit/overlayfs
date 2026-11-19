@@ -139,6 +139,8 @@ struct build
 {
   struct dirsnap *snap;
   const struct layer_obj *dir;
+  /* The emptiness test: stop at the first entry that is visible.  */
+  bool until_visible, visible;
 };
 
 static bool
@@ -188,7 +190,31 @@ build_entry (void *ctx, const struct layer_dirent *ent)
 	  layer_put (&p.obj);
 	}
     }
+  if (b->until_visible && !whiteout)
+    {
+      b->visible = true;
+      return ECANCELED;
+    }
   return dirsnap_add (b->snap, b->dir->layer, &e, whiteout, d_type);
+}
+
+static error_t
+build_layers (struct build *b, const struct layer_obj *layers, unsigned n)
+{
+  error_t err = 0;
+
+  for (unsigned i = 0; !err && i < n; i++)
+    {
+      struct layer_io io;
+      b->dir = &layers[i];
+      err = layer_io_open (b->dir, O_READ, &io);
+      if (!err)
+	{
+	  err = layer_readdir (&io, build_entry, b);
+	  layer_io_close (&io);
+	}
+    }
+  return err;
 }
 
 /* Every directory goes through this, merged or not, so a whiteout is
@@ -197,20 +223,11 @@ error_t
 open_build_snapshot (const struct layer_obj *layers, unsigned n,
 		     struct dirsnap **out)
 {
-  struct build b;
+  struct build b = { .until_visible = false };
   error_t err = dirsnap_new (&b.snap);
 
-  for (unsigned i = 0; !err && i < n; i++)
-    {
-      struct layer_io io;
-      b.dir = &layers[i];
-      err = layer_io_open (b.dir, O_READ, &io);
-      if (!err)
-	{
-	  err = layer_readdir (&io, build_entry, &b);
-	  layer_io_close (&io);
-	}
-    }
+  if (!err)
+    err = build_layers (&b, layers, n);
   if (err)
     {
       dirsnap_free (b.snap);
@@ -219,6 +236,25 @@ open_build_snapshot (const struct layer_obj *layers, unsigned n,
   dirsnap_seal (b.snap);
   *out = b.snap;
   return 0;
+}
+
+/* The same walk and the same rules as the listing, so rmdir and ls
+   agree, but it ends at the first visible entry.  Only the whiteouts
+   passed on the way are kept, to hide their names in the layers
+   below.  */
+error_t
+open_dir_empty (const struct layer_obj *layers, unsigned n, bool *empty)
+{
+  struct build b = { .until_visible = true };
+  error_t err = dirsnap_new (&b.snap);
+
+  if (!err)
+    err = build_layers (&b, layers, n);
+  dirsnap_free (b.snap);
+  if (b.visible)
+    err = 0;
+  *empty = !b.visible;
+  return err;
 }
 
 error_t
