@@ -649,11 +649,11 @@ is the only writer of node layer state.
    view after is worked out from the view alone, not from the plan. Then the
    plan is stopped before every layer mutation: the translator dies and the
    next mount must show the view the last finished step's label names
-   (14,434 cases); the recovery is interrupted too and run again (57,435);
+   (16,154 cases); the recovery is interrupted too and run again (65,827);
    the machine dies with every subset of the unsynced name changes missing
-   (34,674), and again inside the recovery (302,402); each mutation is made
-   to fail, alone and with all later ones (24,768). It takes about two
-   seconds. `tests/mutants.py` breaks the planners and the executor in 22
+   (33,914), and again inside the recovery (318,936); each mutation is made
+   to fail, alone and with all later ones (28,208). It takes about two
+   seconds. `tests/mutants.py` breaks the planners and the executor in 28
    places, one at a time, and requires the matrix to fail each time.
    The model is the weak part of this seam, so the next two exist.
 3. **Guest fault build.** `overlayfs-fault.static` is the same source with

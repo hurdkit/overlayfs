@@ -66,7 +66,7 @@ inode numbering) with the address sanitizer and runs their tests, including
 runs the code that plans and executes every change to the upper directory
 against an in-memory filesystem, stops it before each step, and checks what
 the next mount shows. See [What a crash can leave](#what-a-crash-can-leave).
-`python3 tests/mutants.py` breaks that code in 22 places and checks that
+`python3 tests/mutants.py` breaks that code in 28 places and checks that
 the matrix notices each.
 
 `make overlayfs.stats` builds a binary that counts the RPCs it sends to the
@@ -312,6 +312,36 @@ layer mutation: 16,154 translator deaths, 65,827 interrupted recoveries,
 of those with a second death inside the recovery, and 28,208 injected
 failures. Every one ends in the tree before the operation or the tree
 after it.
+
+**Against Linux 7.0 overlayfs, in the guest** (hurdkit's `make
+overlayfs-test`; every scenario is run on Linux and on the translator and
+the logs are compared). With the upper directory on ext2fs, over one or two
+ext2fs lowers, a squashfs lower, a lower with whiteouts and an opaque
+directory, and an upper that already holds whiteouts: every row agrees, for
+reading, copy-up, removal, rename, creation and the permission checks as an
+unprivileged user; the upper directory holds whiteouts and opaque
+directories where Linux's does; the view is the same after a remount; the
+lowers are byte for byte unchanged; a copy-up that does not fit leaves no
+partial file; eight processes writing for 60 seconds leave a consistent
+tree. With the upper directory on tmpfs four rows differ, only in the
+modification time of directories, which the Hurd's tmpfs does not update;
+and the copy-up row cannot run to its end on the test system, because a
+shrinking truncate on that tmpfs stops the kernel, with or without the
+overlay.
+
+**Fault sweep, in the guest** (`overlayfs-fault.static`). For 24 single
+calls (symlink, link, mkfifo, mkdir, rename of files and directories,
+unlink, rmdir, mkdir over a removed directory, open for writing, open with
+`O_TRUNC`, chmod, utimes of a sparse file, chown of a symlink, chmod of a
+fifo), each layer mutation in turn was made to fail, and separately the
+translator was made to exit there: 490 cases, of which 442 injected a
+fault. After the next mount the tree was the one before the call or the
+one after it in 432. In the other 10, all in a rename of a lower file that
+has a second hard link, the tree was the one before the call except that
+the file had been copied up, which shows as its link count (2 becomes 1,
+as on Linux, which does not undo a copy-up either). In 61 of the 432 the
+only trace of the interrupted call was the same kind: parent directories
+that had been copied up, with their link count and modification time.
 
 **Cost of a copy-up.** A 100 MiB file from a squashfs lower:
 
