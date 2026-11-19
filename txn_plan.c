@@ -342,10 +342,13 @@ plan_rename_dir (const struct slot *src, const struct slot *dst,
     | (src_needs_whiteout ? GUARD_SRC : 0)
     | ((unlink_dst || move_dst_out) && dst->lower_positive ? GUARD_DST : 0);
 
-  if (slot_dir_has_lower (src))
-    return EXDEV;
+  /* In Linux's order: the kinds of the two names are compared before
+     the overlay is asked, and it refuses a merged source before it
+     looks into the target.  */
   if (dst->visible == V_NONDIR)
     return ENOTDIR;
+  if (slot_dir_has_lower (src))
+    return EXDEV;
   if (dst->visible == V_DIR && !dst->dir_empty)
     return ENOTEMPTY;
 

@@ -664,10 +664,10 @@ expect (const struct run *r, const struct view *v0, struct view *vn)
 	return EEXIST;
       if (src->kind == 'd')
 	{
-	  if (dir_has_lower ("p/n"))
-	    return EXDEV;
 	  if (dst && dst->kind != 'd')
 	    return ENOTDIR;
+	  if (dir_has_lower ("p/n"))
+	    return EXDEV;
 	  if (dst && view_has_children (v0, dst_path (r)))
 	    return ENOTEMPTY;
 	}
