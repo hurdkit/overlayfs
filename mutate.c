@@ -463,6 +463,25 @@ netfs_attempt_mkdir (struct iouser *user, struct node *dir, const char *name,
   return locked_dir_op (ONE_MKDIR, user, dir, name, mode);
 }
 
+/* Linux's rule for hard links with fs.protected_hardlinks set, which
+   the distributions set: the owner of a file, and root, may link it;
+   anyone else only a regular file that he may read and write and that
+   is neither setuid nor setgid with group execute.  Without it a user
+   could pin another user's file under a name of his own, and here
+   could make the overlay copy up a file he cannot read.  */
+static error_t
+link_allowed (struct iouser *user, struct stat *st)
+{
+  if (fshelp_isowner (st, user) == 0)
+    return 0;
+  if (!S_ISREG (st->st_mode) || (st->st_mode & S_ISUID)
+      || (st->st_mode & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP)
+      || fshelp_access (st, S_IREAD, user)
+      || fshelp_access (st, S_IWRITE, user))
+    return EPERM;
+  return 0;
+}
+
 /* libnetfs enters with nothing locked.  */
 error_t
 netfs_attempt_link (struct iouser *user, struct node *dir, struct node *file,
@@ -483,8 +502,25 @@ netfs_attempt_link (struct iouser *user, struct node *dir, struct node *file,
   /* A hard link is made in upper, so the file goes there first, with
      its data.  */
   node_lock (file);
-  err = copyup_ensure (file, COPYUP_DATA);
+  err = node_refresh_stat (file);
+  if (!err)
+    err = link_allowed (user, &file->nn_stat);
+  if (!err)
+    err = copyup_ensure (file, COPYUP_DATA);
   node_unlock (file);
+  if (err == EPERM && excl)
+    {
+      /* Linux reports a name that exists before it judges the source.  */
+      struct node *there;
+      pthread_mutex_lock (&dir->lock);
+      if (netfs_attempt_lookup (user, dir, cn.s, &there) == 0)
+	{
+	  node_lock_adopt ();
+	  node_unlock (there);
+	  node_rele (there);
+	  err = EEXIST;
+	}
+    }
   if (err)
     return err;
   return one_slot (ONE_LINK, user, dir, name, 0, file, !excl, NULL);
