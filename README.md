@@ -237,7 +237,13 @@ upper filesystem (`fsck`) before you mount the overlay, as before any use
 of it. If the translator still finds a directory of the upper directory
 that also has a name in the work directory, which only a torn rename can
 leave, it says which, changes neither, and mounts read-only; mount again
-after the check.
+after the check. It cannot find every such directory: it sees one that an
+interrupted operation recorded, and one whose `..` no longer names the
+work directory. One that it does not see is removed from the work
+directory, and its name in the upper directory is left broken until the
+filesystem is checked. Such a directory is new or empty, so no file is
+lost, but a lower directory of that name is hidden. The check before the
+mount is what prevents this.
 
 If a step fails in the middle (the upper filesystem is full, or gives an
 error), the translator undoes the steps before it. If an undo fails as

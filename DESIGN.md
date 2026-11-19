@@ -473,12 +473,31 @@ generation. If one is the same directory, recovery applies the three rules
 (they only fill an absent slot), keeps the guard, wipes nothing, prints the
 name, and the overlay is mounted read-only: no RPC takes one name off a
 directory that has two, so a filesystem check must, and the mount after it
-finishes the recovery. Without a guard (a plain mkdir, a directory
-copy-up) the directory in `S` is empty, and the wipe removes that name
-with `dir_rmdir`. The view is the new one. What `dir_rmdir` does to a
-directory that has a second name is the upper filesystem's business; a
-filesystem that lost power in the middle of a rename needs its check
-before it is used, with or without an overlay.
+finishes the recovery.
+
+Without a guard (a plain mkdir, a directory copy-up, the rmdir of a
+directory that is only in upper) no record names the slot in upper, so
+recovery cannot compare. It looks up `..` in every directory it finds in
+`S` instead. If `..` is not `S`, the directory has a name somewhere else:
+recovery prints the same message, wipes nothing, and the overlay is
+mounted read-only. Review finding C1 **measured** what happened before:
+the wipe sent `dir_rmdir` for that name, which is not a call to make on a
+filesystem in that state, and the mount failed with `EIO`.
+
+This check has a limit. A rename of a directory between two directories
+writes three blocks: the new name, the old name, and the `..` inside the
+directory. A power loss can keep any of them. If it keeps both names and
+a `..` that names `S`, no RPC shows the overlay the second name. The wipe
+then removes the directory by its name in `S`, and the name in upper is
+left without a directory (**measured** on a crafted ext2 image: the name
+shows as a broken entry and hides the lower directory of that name).
+Such a directory holds no user data: it is new, or the empty copy of a
+lower directory, or one that rmdir has just found empty. `e2fsck` run
+before the mount removes the name in `S` and keeps the one in upper
+(**measured** on the same image). So the rule is the one for any
+filesystem that lost power in the middle of a rename: check it before it
+is used, with or without an overlay. The overlay sees one of the two
+states that are left if that is skipped, not both.
 
 **The guard record** is a file `guard` in the work directory: one or two
 slots, each the path of a directory below the upper root and a name, and
@@ -683,7 +702,8 @@ non-blocking exclusive `file_lock` held for the life of the mount; open or
 make `work/`; make and sync the shared whiteout; resolve the guard by the three
 rules above, syncing each change before the guard is unlinked; wipe `work/`
 (neither the unlink nor the wipe if a guarded directory also has a name in
-`work/`: see "Staged directories"); make and sync the marker. Then `txn_selftest` runs the primitives inside
+`work/`, and no wipe if a directory in `work/` has another parent: see
+"Staged directories"); make and sync the marker. Then `txn_selftest` runs the primitives inside
 `work/`. The wipe removes only whiteouts, markers and directories that
 become empty. A regular file in `work/` cannot be ours, so it is left and
 logged. Linux deletes everything there (research E10); this is stricter
@@ -989,7 +1009,7 @@ brief.
 | Directory rename onto an empty directory | the rename replaces it | the target is moved to staging first whenever a later step can fail | Sketch wrong: the undo could not put a replaced directory back. Found by fault injection in the matrix. |
 | File rename with a lower source name | two links | a guard, two links with a sync of the target directory between them, a sync of the source directory | Under M2 the whiteout could survive and the new name not: the only name of the file lost. The guard turns "both names" after a crash into the new view. |
 | Directory copy-up | mkdir, attributes, rename | also a sync before the rename, a sync of staging and the times set again after it, a sync of the parent | The attributes must be on disk before the name; moving a directory changes its times (**measured**: copied-up directories showed the copy time). |
-| M2 and renames | one rename is whole or missing | also modelled as two changes, one per directory; staging is synced after every rename out of it or into it; recovery leaves a staged directory alone that a guarded slot also names | Review finding A2a: ext2fs writes each directory on its own. With only the new name kept, the mount's wipe would have deleted the whiteouts of a live directory. |
+| M2 and renames | one rename is whole or missing | also modelled as two changes, one per directory; staging is synced after every rename out of it or into it; recovery leaves a staged directory alone that a guarded slot also names, or whose `..` is not the staging directory | Review finding A2a: ext2fs writes each directory on its own. With only the new name kept, the mount's wipe would have deleted the whiteouts of a live directory. |
 | Shared whiteout and marker | made at mount | made and synced at mount | A whiteout whose inode is not on disk is a dangling entry after a machine crash. |
 | Self-test | moves a directory into upper and back | stays inside the work directory | It changed the upper root's mtime at every mount (**measured**), and a crash would have left a directory in the merged view. |
 | Opaque on rename | when the target name exists below | when the target's parent is merged, or the name exists below | Missed: Linux M6 is about the parent (**measured** against the Linux upper). |

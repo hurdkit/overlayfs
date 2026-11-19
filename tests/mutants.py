@@ -50,6 +50,11 @@ MUTANTS = [
      "txn_exec.c",
      "  if (!g->exists || g->kind != PR_DIR)\n    return 0;",
      "  return 0;"),
+    ("recovery removes a staged directory whose \"..\" is elsewhere",
+     "txn_exec.c",
+     "  for (size_t at = 0; !err && !stuck && at < names.len;\n"
+     "       at += strlen (names.buf + at) + 1)\n"
+     "    err = staged_astray (env, names.buf + at, &stuck, log);\n", ""),
     ("file rename does not sync the new name before the whiteout", "txn_plan.c",
      "  add_dir_name (p, ST_SYNC, R_DST_DIR, N_NONE, SV_WINDOW);\n", ""),
     ("file rename puts the whiteout first", "txn_plan.c",

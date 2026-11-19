@@ -33,6 +33,7 @@ struct mop model_log[MLOG_MAX];
 unsigned model_nlog;
 jmp_buf model_crash_jmp;
 bool model_torn_renames;
+bool model_upper_died;
 
 static enum model_fault fault_mode;
 static unsigned fault_at, mutations;
@@ -180,7 +181,20 @@ apply_rename (const struct mop *op, enum rename_half half)
   if (half == RH_WHOLE)
     del_ent (dir, from_at);
   model.obj[moved].nlink--;
+  if (model.obj[moved].kind == MK_DIR)
+    model.obj[moved].parent = op->dir2;
   return add_ent (to, op->name2, moved);
+}
+
+static int
+names_of (int obj)
+{
+  int n = 0;
+  for (int i = 0; i < MOBJ_MAX; i++)
+    if (model.obj[i].kind == MK_DIR)
+      for (int k = 0; k < model.obj[i].nent; k++)
+	n += model.obj[i].ent[k].obj == obj;
+  return n;
 }
 
 static error_t
@@ -205,6 +219,7 @@ apply (const struct mop *op)
 	return EEXIST;
       new_obj (op->obj, MK_DIR, dir->layer);
       model.obj[op->obj].mode = op->val;
+      model.obj[op->obj].parent = op->dir;
       return add_ent (dir, op->name, op->obj);
 
     case MO_LINK:
@@ -245,6 +260,12 @@ apply (const struct mop *op)
 	return ENOTDIR;
       if (model.obj[dir->ent[at].obj].nent != 0)
 	return ENOTEMPTY;
+      if (names_of (dir->ent[at].obj) > 1
+	  && model.obj[dir->ent[at].obj].parent != op->dir)
+	{
+	  model_upper_died = true;
+	  return EIO;
+	}
       del_ent (dir, at);
       return 0;
 
@@ -407,6 +428,7 @@ model_add (unsigned layer, const char *path, char kind, int tag)
 		     : MK_FILE, layer);
   model.obj[obj].data = tag;
   model.obj[obj].mode = kind == 'd' ? 0755 : 0644;
+  model.obj[obj].parent = dir;
   add_ent (&model.obj[dir], slash ? slash + 1 : path, obj);
   return obj;
 }
@@ -556,6 +578,14 @@ layer_probe (const struct layer_obj *dir, const char *name, bool want_opaque,
   out->kind = model.obj[i].kind != MK_DIR ? PR_NONDIR
     : want_opaque && find_ent (&model.obj[i], OVL_OPAQUE_NAME) >= 0
     ? PR_DIR_OPAQUE : PR_DIR;
+}
+
+error_t
+layer_parent_stat (const struct layer_obj *dir, struct ovl_stat *st)
+{
+  obj_of (dir);
+  fill_stat (model.obj[OBJ (dir->handle)].parent, st);
+  return 0;
 }
 
 error_t

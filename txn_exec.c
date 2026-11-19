@@ -471,6 +471,11 @@ guarded_look (struct txn_env *env, const struct guard_slot *slot,
   return 0;
 }
 
+#define STAGED_TWICE_MSG \
+  "is also a directory of --upperdir, which a crash left under two " \
+  "names: mounting read-only; check the filesystem of --upperdir " \
+  "(fsck) and mount again"
+
 /* A machine crash can keep half of a rename between upper and the
    staging directory, and then one directory has a name in each.  No
    RPC takes one name off such a directory without emptying it, so the
@@ -502,11 +507,45 @@ staged_twice (struct txn_env *env, const struct guarded *g,
 	{
 	  *twice = true;
 	  if (log)
-	    log ("is also a directory of --upperdir, which a crash left "
-		 "under two names: mounting read-only; check the filesystem "
-		 "of --upperdir (fsck) and mount again", staged->buf + at);
+	    log (STAGED_TWICE_MSG, staged->buf + at);
 	  return 0;
 	}
+    }
+  return 0;
+}
+
+/* The same without a guard: a directory copy-up, a plain mkdir and the
+   rmdir of a directory that is only in upper rename a directory out of
+   the staging directory or into it with no record.  A directory found
+   there whose ".." is another directory has a name in that one too.
+   Emptying it would empty a directory of upper, and a dir_rmdir by
+   this name is not a call to make on a filesystem in that state.  */
+static error_t
+staged_astray (struct txn_env *env, const char *name, bool *astray,
+	       void (*log) (const char *msg, const char *name))
+{
+  struct ovl_stat staging, parent;
+  struct probe p;
+  error_t err;
+
+  layer_probe (&env->staging.o, name, false, &p);
+  if (p.kind == PR_ERROR)
+    return p.err;
+  if (p.kind != PR_DIR && p.kind != PR_NONDIR)
+    return 0;
+  err = p.kind == PR_DIR ? layer_parent_stat (&p.obj, &parent) : 0;
+  layer_put (&p.obj);
+  if (p.kind != PR_DIR)
+    return 0;
+  if (!err)
+    err = layer_stat (&env->staging.o, &staging);
+  if (err)
+    return err;
+  if (parent.real_ino != staging.real_ino || parent.gen != staging.gen)
+    {
+      *astray = true;
+      if (log)
+	log (STAGED_TWICE_MSG, name);
     }
   return 0;
 }
@@ -638,6 +677,9 @@ txn_recover (struct mut *m, struct txn_env *env,
   if (err)
     return err;
   err = guard_resolve (m, env, &names, &stuck, log);
+  for (size_t at = 0; !err && !stuck && at < names.len;
+       at += strlen (names.buf + at) + 1)
+    err = staged_astray (env, names.buf + at, &stuck, log);
   if (stuck)
     env->failed = true;
   for (size_t at = 0; !err && !stuck && at < names.len;

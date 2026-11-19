@@ -96,7 +96,13 @@
    holds; if one is the same directory, it applies the rules, keeps the
    record, wipes nothing, says so and sets env->failed.  No RPC takes
    one name off such a directory, so a filesystem check has to; the
-   mount after it finishes the recovery.
+   mount after it finishes the recovery.  Outside a guard there is no
+   slot to compare with, so recovery looks at ".." of every directory in
+   the staging directory: one whose ".." is another directory has a
+   name there, and recovery wipes nothing, says so and sets env->failed.
+   A directory with a second name whose ".." still names the staging
+   directory cannot be told from a leftover and is removed; only the
+   filesystem check before the mount prevents that.
 
    AFTER A FAILED STEP
    Before the commit, the executor undoes the renames, links and
@@ -377,8 +383,9 @@ error_t guard_decode (const char *buf, size_t len, unsigned *flags,
 
 /* Resolve the guard by the rules at the top of this file, then wipe the
    staging directory; neither removes the record nor wipes when a
-   guarded directory also has a name in the staging directory (STAGED
-   DIRECTORIES), and sets ENV->failed then.  A directory rename that recovery cannot finish
+   guarded directory also has a name in the staging directory, and does
+   not wipe when a directory there has another parent (STAGED
+   DIRECTORIES); sets ENV->failed in both cases.  A directory rename that recovery cannot finish
    (the upper filesystem refuses it) falls back to the third rule: the
    target stays removed.  Idempotent: a
    crash anywhere inside it and a second run give the same result.  The

@@ -66,6 +66,10 @@ struct mobj
      the plain file the object was made as.  */
   bool kind_volatile;
   int nlink;
+  /* Of a directory: the object its ".." names.  A rename between two
+     directories sets it together with the new name, so a crash that
+     keeps only the new name leaves it at the new parent.  */
+  int parent;
   int nent;
   struct { char name[MNAME_MAX]; int obj; } ent[MENT_MAX];
   int nbytes;                 /* real bytes, for the guard record */
@@ -101,6 +105,14 @@ struct model
 };
 
 extern struct model model;
+
+/* Set when a directory that has two names was removed with dir_rmdir by
+   the name its ".." does not belong to: a call the overlay must never
+   make.  The other case, the name its ".." belongs to, takes that name
+   away here and no more; a real filesystem frees the directory and
+   leaves the other name dangling, and no RPC lets the overlay tell
+   that state from a directory with one name.  */
+extern bool model_upper_died;
 
 /* The log of mutations since model_log_reset, for model M2.  */
 extern struct mop model_log[MLOG_MAX];

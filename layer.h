@@ -132,6 +132,9 @@ void layer_probe (const struct layer_obj *dir, const char *name,
 
 error_t layer_stat (const struct layer_obj *obj, struct ovl_stat *st);
 
+/* The directory that ".." names in directory DIR.  */
+error_t layer_parent_stat (const struct layer_obj *dir, struct ovl_stat *st);
+
 /* Open a port with MODES on OBJ.  The port does not update access
    times, and on a symlink it reads the target.  */
 error_t layer_io_open (const struct layer_obj *obj, int modes,

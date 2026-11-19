@@ -380,6 +380,19 @@ layer_probe (const struct layer_obj *dir, const char *name,
 }
 
 error_t
+layer_parent_stat (const struct layer_obj *dir, struct ovl_stat *st)
+{
+  mach_port_t port;
+  error_t err = lookup_one (dir->handle, "..", OBJ_FLAGS, &port);
+
+  if (err)
+    return err;
+  err = stat_in_layer (port, dir->layer, st);
+  port_drop (port);
+  return err;
+}
+
+error_t
 layer_stat (const struct layer_obj *obj, struct ovl_stat *st)
 {
   return stat_in_layer (obj->handle, obj->layer, st);

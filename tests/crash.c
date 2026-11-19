@@ -543,6 +543,12 @@ mount (void)
   error_t err = txn_mount (&the_mut, &env, &(struct layer_obj)
 			   { model.root[0] + 1, 0 },
 			   &(struct layer_obj) { model.work + 1, 0 }, 7, NULL);
+  if (model_upper_died)
+    {
+      fail ("mount: dir_rmdir of a directory that has a second name, by "
+	    "the name its \"..\" does not belong to");
+      abort ();
+    }
   if (err)
     {
       fail ("mount: %s", strerror (err));
