@@ -192,7 +192,11 @@ against 0.20 s on the squashfs mount (one guest, three runs each).
   mounted, except for a lower file with several names.
 - **Permissions.** The caller is checked against the merged view: write and
   search permission on the directory, the sticky bit, ownership for
-  `chmod`, `chown` and `utimes`. A new object belongs to the caller; its
+  `chmod`, `chown` and `utimes`. A caller who may not search a directory
+  gets `EACCES` from every call on a name in it, whether the name exists
+  or not. A call that is refused changes nothing in the upper directory:
+  every check is made before a file is copied up. A new object belongs to
+  the caller; its
   group is the caller's, or the directory's if that is setgid. `chown`, and
   a write by a caller who is not root, drop the setuid and setgid bits.
 

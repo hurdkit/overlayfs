@@ -171,6 +171,30 @@ stat_of (const struct ovl_stat *st, struct stat *out)
   out->st_author = st->author;
 }
 
+/* May USER look a name up in DIR, which is locked?  */
+static error_t
+dir_search_locked (struct iouser *user, struct node *dir)
+{
+  error_t err = dir->nn->detached ? ENOENT : node_refresh_stat (dir);
+  if (!err)
+    err = fshelp_access (&dir->nn_stat, S_IEXEC, user);
+  return err;
+}
+
+/* The same with no node lock held.  A caller who may not search DIR
+   must learn nothing about a name in it, so this comes before any
+   answer that depends on the name.  */
+static error_t
+dir_search (struct iouser *user, struct node *dir)
+{
+  error_t err;
+
+  node_lock (dir);
+  err = dir_search_locked (user, dir);
+  node_unlock (dir);
+  return err;
+}
+
 /* May USER change the names in DIR, and remove or replace the object
    VICTIM in it (NULL when the name is free)?  Also fills *AT for an
    object USER creates in DIR.  No node lock held.  */
@@ -182,12 +206,7 @@ dir_modify (struct iouser *user, struct node *dir,
   error_t err;
 
   node_lock (dir);
-  if (dir->nn->detached)
-    err = ENOENT;
-  else
-    err = node_refresh_stat (dir);
-  if (!err)
-    err = fshelp_access (&dir->nn_stat, S_IEXEC, user);
+  err = dir_search_locked (user, dir);
   if (!err)
     {
       if (victim)
@@ -325,7 +344,11 @@ one_check (enum one_op op, struct iouser *user, struct node *dir,
 	   struct new_attrs *attrs, bool *nothing)
 {
   bool removes = op == ONE_UNLINK || op == ONE_RMDIR;
-  error_t err = 0;
+  error_t err = dir_search (user, dir);
+
+  *nothing = false;
+  if (err)
+    return err;
 
   /* A link over another name of the same file changes nothing.  */
   *nothing = op == ONE_LINK && replace && ms->child == file;
@@ -359,17 +382,16 @@ one_check (enum one_op op, struct iouser *user, struct node *dir,
   /* Linux reports a name that exists before it judges the source.  */
   if (!err && op == ONE_LINK)
     err = link_source_ok (user, file);
-  /* The name's own answer (ENOENT, EEXIST, ENOTEMPTY) comes before the
-     permission check only where Linux has it so: a name that is there
-     is reported to a caller who may search the directory.  */
-  if (!err || err == EEXIST || err == ENOTEMPTY || err == EISDIR
-      || err == ENOTDIR)
+  /* The caller may search the directory, so he may know which names
+     are in it.  ENOENT and EEXIST come before the write permission, as
+     on Linux; what the object is does not.  */
+  if (!err || err == ENOTEMPTY || err == EISDIR || err == ENOTDIR)
     {
       error_t perr = dir_modify (user, dir,
 				 ms->s.visible != V_NEGATIVE
 				 && (removes || replace) ? &ms->s.st : NULL,
 				 mode, attrs);
-      if (perr && !(err == EEXIST && perr != ENOENT))
+      if (perr)
 	err = perr;
     }
   return err;

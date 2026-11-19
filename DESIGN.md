@@ -789,12 +789,12 @@ check when the copy was made.
 
 | Entry point | Checks, in order | First layer change | The checks come first because |
 |---|---|---|---|
-| create (`netfs_attempt_create_file`) | writable mount; the name is one component and not the marker's; the name is free; search and write permission on the directory | the directory chain is copied up (`copyup_ensure_dir`) | `one_slot` calls `one_check` and stops on its error before `copyup_ensure_dir` |
+| create (`netfs_attempt_create_file`) | writable mount; the name is one component and not the marker's; search permission on the directory; the name is free; write permission on the directory | the directory chain is copied up (`copyup_ensure_dir`) | `one_slot` calls `one_check` and stops on its error before `copyup_ensure_dir` |
 | mkdir (`netfs_attempt_mkdir`) | as create | as create | as create |
-| unlink (`netfs_attempt_unlink`) | writable mount; the name; the name is there and is not a directory; search and write permission on the directory, the sticky bit against the object | as create | as create |
+| unlink (`netfs_attempt_unlink`) | writable mount; the name; search permission on the directory; the name is there and is not a directory; write permission on the directory, the sticky bit against the object | as create | as create |
 | rmdir (`netfs_attempt_rmdir`) | as unlink, with: is a directory, and its merged listing is empty | as create | as create; the emptiness test reads directories only |
 | mkfile (`netfs_attempt_mkfile`), the first step of symlink, mknod, mkfifo and bind | writable mount; search and write permission on the directory | an unnamed file in the staging directory (`layer_mkfile`) | `dir_modify` is the call before it |
-| link (`netfs_attempt_link`) | writable mount; the name; the name is free (unless the link replaces); `name/` names nothing; the file is not a directory, still has a name or never had one, and the caller may link it (`link_allowed`); search and write permission on the directory | the file is copied up (`copyup_ensure`), then the directory chain | `one_slot` copies the file up only after `one_check` returned 0 |
+| link (`netfs_attempt_link`) | writable mount; the name; search permission on the directory; the name is free (unless the link replaces); `name/` names nothing; the file is not a directory, still has a name or never had one, and the caller may link it (`link_allowed`); write permission on the directory | the file is copied up (`copyup_ensure`), then the directory chain | `one_slot` copies the file up only after `one_check` returned 0 |
 | rename (`netfs_attempt_rename`) | writable mount; both names; search permission on the source directory and the source is there (the lookup); permission on both directories, the sticky bit against the source and the target; `name/` for a file; the same file under both names; a directory into itself; write permission on a directory that moves; the kinds of source and target, `excl`, a merged source directory, a target that is not empty | the source file is copied up, then both directory chains | the loop copies up only after `rename_check` returned 0 |
 | chmod (`netfs_attempt_chmod`) | a type change is one the overlay knows; writable mount; the caller owns the object | the object is copied up | `own_and_copy_up` calls `owner_ok` first |
 | chown (`netfs_attempt_chown`) | writable mount; the caller owns the object; only root gives it away or into a group he is not in | the object is copied up | `owner_ok` and the give-away test come before `copy_up_for` |
@@ -803,6 +803,19 @@ check when the copy was made.
 | open for write, open with `O_TRUNC` (`netfs_check_open_permissions`) | the type takes writes; read, write and execute permission as the open asks; write permission for `O_TRUNC` | the file is copied up, without its data for `O_TRUNC` | the function returns the error before `copyup_ensure` |
 | truncate (`netfs_S_file_set_size`) | writable mount; the port was opened for writing, or is the one an `O_TRUNC` open was granted; a regular file | the file is copied up if it is not in upper yet; else the size is set | `netfs_S_file_set_size` and `set_size` return the error before `copyup_ensure` |
 | write, writable mapping (`netfs_attempt_write`, `netfs_S_io_map`) | libnetfs: the port was opened for writing; a regular file | as truncate | the port's open mode was checked by the open |
+
+**Search permission comes before any answer about a name.** `one_check`
+starts with `dir_search`, the lookup that rename makes of its source and
+the one libnetfs makes for `O_CREAT` check it first, and rename checks
+the target directory before it compares the target with the source. So a
+caller who may not search a directory gets `EACCES` for a name that is
+there and for one that is not. A caller who may search it gets the name's
+own answer (`ENOENT`, `EEXIST`) before the answer about write permission,
+as on Linux. **Measured** as uid 1000 against a 0700 directory of root, in
+a lower layer and in upper: 27 calls on a name that exists and on one
+that does not all give `EACCES`, as plain ext2fs does in the same guest.
+Before, `mkdir` and `link` answered `EEXIST` and `unlink` and `rmdir`
+answered `ENOENT`.
 
 What comes after the first change is only what a layer answers: no
 space, a quota, an I/O error, or a slot that is not what the probe saw
