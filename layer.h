@@ -28,6 +28,10 @@
      with an empty name is reauthenticated with the translator's auth
      port.  Any reply with a non-empty retry name, or FS_RETRY_MAGICAL,
      is a layer trying to redirect us: EIO.
+   - A name sent to a layer is one component: not empty, not "." or
+     "..", no '/'.  Anything else is refused here with EINVAL and no RPC
+     is sent.  A layer would resolve a longer name itself, to a place
+     the caller was never checked against.
    - Every object returned is io_stat'ed.  Its st_fsid must equal that
      of its layer root, else EIO.  S_ITRANS bits are stripped and the
      passive bit is reported separately.
@@ -118,7 +122,8 @@ void layer_put (struct layer_obj *obj);      /* drop one; zeroes *obj */
 /* ---- Reading (stage 1) ---- */
 
 /* Look up NAME in directory DIR of one layer and classify it.  Never
-   fails: an error is PR_ERROR.  If WANT_OPAQUE and the result is a
+   fails: an error is PR_ERROR, and a NAME that is not one component is
+   PR_ERROR with EINVAL.  If WANT_OPAQUE and the result is a
    directory, also look for the marker inside it (one more RPC).
    Callers pass false for the lowest layer, where opacity changes
    nothing.  */
@@ -169,6 +174,9 @@ error_t layer_readdir (const struct layer_io *dir,
    bytes, or no bytes at all.  */
 error_t wire_dirent_next (const void *buf, size_t len, size_t *pos,
 			  struct layer_dirent *ent);
+
+/* NAME is one path component that may be sent to a layer (wire.c).  */
+bool wire_component_ok (const char *name);
 
 /* Memory objects for io_map.  IO must have been opened with exactly the
    modes of the client's open, so that the layer hands out no more than

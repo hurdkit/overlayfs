@@ -121,6 +121,12 @@ lookup_one (mach_port_t dir, const char *name, int flags, mach_port_t *out)
 }
 
 static error_t
+component (const char *name)
+{
+  return wire_component_ok (name) ? 0 : EINVAL;
+}
+
+static error_t
 convert_stat (const io_statbuf_t *st, struct ovl_stat *out)
 {
   switch (st->st_mode & S_IFMT)
@@ -322,7 +328,9 @@ layer_probe (const struct layer_obj *dir, const char *name,
   error_t err;
 
   memset (out, 0, sizeof *out);
-  err = lookup_one (dir->handle, name, OBJ_FLAGS, &port);
+  err = component (name);
+  if (!err)
+    err = lookup_one (dir->handle, name, OBJ_FLAGS, &port);
   if (err == ENOENT || err == ENAMETOOLONG)
     {
       out->kind = PR_ABSENT;
@@ -847,6 +855,8 @@ layer_link (struct mut *m, struct upper_obj *dir, const char *name,
 {
   error_t err = layer_fault_gate ("dir_link");
   (void) m;
+  if (!err)
+    err = component (name);
   if (err)
     return err;
   OVL_COUNT (rpc_other);
@@ -860,6 +870,10 @@ layer_rename (struct mut *m, struct upper_obj *fromdir, const char *from,
 {
   error_t err = layer_fault_gate ("dir_rename");
   (void) m;
+  if (!err)
+    err = component (from);
+  if (!err)
+    err = component (to);
   if (err)
     return err;
   OVL_COUNT (rpc_other);
@@ -872,6 +886,8 @@ layer_unlink (struct mut *m, struct upper_obj *dir, const char *name)
 {
   error_t err = layer_fault_gate ("dir_unlink");
   (void) m;
+  if (!err)
+    err = component (name);
   if (err)
     return err;
   OVL_COUNT (rpc_other);
@@ -883,6 +899,8 @@ layer_rmdir (struct mut *m, struct upper_obj *dir, const char *name)
 {
   error_t err = layer_fault_gate ("dir_rmdir");
   (void) m;
+  if (!err)
+    err = component (name);
   if (err)
     return err;
   OVL_COUNT (rpc_other);
@@ -897,6 +915,8 @@ layer_mkdir (struct mut *m, struct upper_obj *dir, const char *name,
   struct ovl_stat st;
   error_t err = layer_fault_gate ("dir_mkdir");
   (void) m;
+  if (!err)
+    err = component (name);
   if (err)
     return err;
   OVL_COUNT (rpc_other);

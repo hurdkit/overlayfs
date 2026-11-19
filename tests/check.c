@@ -452,6 +452,18 @@ test_wire (void)
 /* ---- inode numbers ---- */
 
 static void
+test_component (void)
+{
+  static const char *const good[] = { "a", "...", ".a", "a.", "a b", "\\" };
+  static const char *const bad[] = { "", ".", "..", "/", "a/", "/a", "a/b",
+				     "../a", "a/..", "a//b" };
+  for (size_t i = 0; i < sizeof good / sizeof *good; i++)
+    CHECK (wire_component_ok (good[i]), "refused \"%s\"", good[i]);
+  for (size_t i = 0; i < sizeof bad / sizeof *bad; i++)
+    CHECK (!wire_component_ok (bad[i]), "passed \"%s\"", bad[i]);
+}
+
+static void
 test_ino (void)
 {
   static const struct { unsigned nlower, shift; } shifts[] =
@@ -556,6 +568,7 @@ main (void)
   test_merge ();
   test_dirsnap ();
   test_wire ();
+  test_component ();
   test_ino ();
   test_origin ();
   if (failures)
@@ -564,6 +577,6 @@ main (void)
       return 1;
     }
   puts ("check: merge rules, directory snapshots, dirent parser "
-	"(100000 fuzzed buffers), inode numbers, origin map: ok");
+	"(100000 fuzzed buffers), layer name check, inode numbers, origin map: ok");
   return 0;
 }

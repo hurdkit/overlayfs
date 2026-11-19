@@ -63,17 +63,36 @@ mslot_close (struct mslot *ms)
   memset (ms, 0, sizeof *ms);
 }
 
-static error_t
-name_ok (const char *name)
+/* A name as a client sent it, checked and copied.  libnetfs hands the
+   names of dir_mkdir, dir_rmdir, dir_unlink, dir_link and dir_rename
+   over as they came, and a libc leaves the trailing slashes of
+   "mkdir d/" on.  Those are taken off here; a '/' anywhere else is
+   refused, so every name below this point is one component.  */
+struct cname
 {
-  size_t len = strlen (name);
-  if (len == 0 || strcmp (name, ".") == 0 || strcmp (name, "..") == 0)
+  char s[OVL_NAME_MAX + 1];
+  bool dir_only;              /* it ended in '/': it names a directory or
+				 nothing */
+};
+
+static error_t
+name_take (const char *in, struct cname *out)
+{
+  size_t len = strlen (in);
+
+  out->dir_only = len > 0 && in[len - 1] == '/';
+  while (len > 0 && in[len - 1] == '/')
+    len--;
+  if (len == 0 || memchr (in, '/', len)
+      || (in[0] == '.' && (len == 1 || (len == 2 && in[1] == '.'))))
     return EINVAL;
   if (len > OVL_NAME_MAX)
     return ENAMETOOLONG;
   /* The marker's name is the overlay's own.  */
-  if (merge_name_reserved (name, len))
+  if (merge_name_reserved (in, len))
     return EPERM;
+  memcpy (out->s, in, len);
+  out->s[len] = '\0';
   return 0;
 }
 
@@ -259,9 +278,11 @@ enum one_op { ONE_UNLINK, ONE_RMDIR, ONE_MKDIR, ONE_CREATE, ONE_LINK };
    node, referenced.  */
 static error_t
 one_slot (enum one_op op, struct iouser *user, struct node *dir,
-	  const char *name, mode_t mode, struct node *file, bool replace,
+	  const char *client_name, mode_t mode, struct node *file, bool replace,
 	  struct node **made)
 {
+  struct cname cn;
+  const char *name = cn.s;
   struct mut *m;
   struct mslot ms;
   struct txn_args args = { 0 };
@@ -273,7 +294,7 @@ one_slot (enum one_op op, struct iouser *user, struct node *dir,
 
   err = copyup_writable ();
   if (!err)
-    err = name_ok (name);
+    err = name_take (client_name, &cn);
   if (err)
     return err;
 
@@ -312,6 +333,9 @@ one_slot (enum one_op op, struct iouser *user, struct node *dir,
 	err = plan_create (&ms.s, true, replace, &plan);
 	break;
       }
+  /* "name/" where the operation makes or removes a non-directory.  */
+  if (!err && cn.dir_only && op != ONE_MKDIR && op != ONE_RMDIR)
+    err = ms.s.visible == V_NEGATIVE ? ENOENT : ENOTDIR;
   /* The name's own answer (ENOENT, EEXIST, ENOTEMPTY) comes before the
      permission check only where Linux has it so: a name that is there
      is reported to a caller who may search the directory.  */
@@ -447,10 +471,15 @@ error_t
 netfs_attempt_link (struct iouser *user, struct node *dir, struct node *file,
 		    const char *name, int excl)
 {
+  struct cname cn;
   error_t err = copyup_writable ();
 
   if (!err && node_is_dir (file))
     err = EPERM;
+  /* Before the copy-up: a name that cannot be linked must not move a
+     file into upper.  */
+  if (!err)
+    err = name_take (name, &cn);
   if (err)
     return err;
 
@@ -512,9 +541,11 @@ netfs_attempt_mkfile (struct iouser *user, struct node *dir, mode_t mode,
 /* libnetfs enters with nothing locked.  */
 error_t
 netfs_attempt_rename (struct iouser *user, struct node *fromdir,
-		      const char *fromname, struct node *todir,
-		      const char *toname, int excl)
+		      const char *client_from, struct node *todir,
+		      const char *client_to, int excl)
 {
+  struct cname cfrom, cto;
+  const char *fromname = cfrom.s, *toname = cto.s;
   struct node *src = NULL, *held[4];
   struct mslot from, to;
   struct txn_args args = { 0 };
@@ -525,9 +556,9 @@ netfs_attempt_rename (struct iouser *user, struct node *fromdir,
 
   err = copyup_writable ();
   if (!err)
-    err = name_ok (fromname);
+    err = name_take (client_from, &cfrom);
   if (!err)
-    err = name_ok (toname);
+    err = name_take (client_to, &cto);
   if (err)
     return err;
 
@@ -542,7 +573,8 @@ netfs_attempt_rename (struct iouser *user, struct node *fromdir,
 	return err;
       node_lock_adopt ();
       if (!node_is_dir (src))
-	err = copyup_ensure (src, COPYUP_DATA);
+	err = cfrom.dir_only || cto.dir_only ? ENOTDIR
+	  : copyup_ensure (src, COPYUP_DATA);
       node_unlock (src);
       if (err)
 	{

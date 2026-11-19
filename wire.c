@@ -27,6 +27,13 @@
    because a layer chooses the alignment of its records.  */
 #define WIRE_HEADER 12
 
+bool
+wire_component_ok (const char *name)
+{
+  return name[0] != '\0' && strcmp (name, ".") != 0
+    && strcmp (name, "..") != 0 && !strchr (name, '/');
+}
+
 error_t
 wire_dirent_next (const void *buf, size_t len, size_t *pos,
 		  struct layer_dirent *ent)
