@@ -94,7 +94,9 @@ void open_put_layers (struct layer_obj *layers, unsigned n);
 
 /* netfs_check_open_permissions saw O_TRUNC on NP and allowed it.  The
    open libnetfs makes next on this thread, if it is of NP, gets the
-   grant.  */
+   grant.  NULL withdraws it; main.c does that at the start of every
+   request, so a grant lives no longer than the request it was made
+   in.  */
 void open_grant_truncate (struct node *np);
 /* Use up the grant of PO.  False if it has none.  */
 bool open_take_truncate (struct peropen *po);

@@ -254,6 +254,25 @@ print_counters (void)
 }
 #endif
 
+/* libnetfs's demuxer, with one line added.  A thread carries the
+   truncate grant from netfs_check_open_permissions to the open libnetfs
+   makes next (open.h).  If that open is never made, because libnetfs
+   ran out of memory in between, the grant must not wait on the thread
+   for the open of a later request: every request starts without one.  */
+boolean_t netfs_io_server (mach_msg_header_t *, mach_msg_header_t *);
+boolean_t netfs_fs_server (mach_msg_header_t *, mach_msg_header_t *);
+boolean_t netfs_fsys_server (mach_msg_header_t *, mach_msg_header_t *);
+boolean_t netfs_ifsock_server (mach_msg_header_t *, mach_msg_header_t *);
+
+int
+netfs_demuxer (mach_msg_header_t *inp, mach_msg_header_t *outp)
+{
+  open_grant_truncate (NULL);
+  return netfs_io_server (inp, outp) || netfs_fs_server (inp, outp)
+    || ports_notify_server (inp, outp) || netfs_fsys_server (inp, outp)
+    || ports_interrupt_server (inp, outp) || netfs_ifsock_server (inp, outp);
+}
+
 int
 main (int argc, char **argv)
 {
