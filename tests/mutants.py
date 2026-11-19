@@ -17,9 +17,9 @@ MUTANTS = [
     ("directory copy-up is not synced before it gets its name", "txn_plan.c",
      "      add_obj (p, ST_SYNC, R_TMP0, SV_OLD);\n"
      "      add_rename (p, R_STAGING, N_TMP0, R_SRC_DIR, N_SRC, true, SV_NEW);\n"
-     "      add_commit (p);\n    }\n  else",
+     "      add_commit (p);\n      add_obj (p, ST_SET_TIMES",
      "      add_rename (p, R_STAGING, N_TMP0, R_SRC_DIR, N_SRC, true, SV_NEW);\n"
-     "      add_commit (p);\n    }\n  else"),
+     "      add_commit (p);\n      add_obj (p, ST_SET_TIMES"),
     ("file rename does not sync the new name before the whiteout", "txn_plan.c",
      "  add_dir_name (p, ST_SYNC, R_DST_DIR, N_NONE, SV_BOTH_NAMES);\n", ""),
     ("file rename puts the whiteout first", "txn_plan.c",
@@ -71,7 +71,7 @@ MUTANTS = [
      "  bool src_needs_whiteout = src->lower_positive;",
      "  bool src_needs_whiteout = false;"),
     ("directory rename over a lower name is not made opaque", "txn_plan.c",
-     "  if (dst->lower_positive && src->upper != US_DIR_OPAQUE)",
+     "  if ((dst->lower_positive || dst->parent_merged)\n      && src->upper != US_DIR_OPAQUE)",
      "  if (false)"),
     ("directory rename clears the guard without syncing the source directory", "txn_plan.c",
      "      add_dir_name (p, ST_SYNC, R_SRC_DIR, N_NONE, SV_NEW);\n"

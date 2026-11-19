@@ -72,6 +72,8 @@
 #include "layer.h"
 #include "merge.h"
 
+#include <stdatomic.h>
+
 #define OVL_GUARD_NAME "guard"
 #define OVL_STAGING_NAME "work"
 
@@ -110,6 +112,8 @@ struct slot
   unsigned nobjs;
   struct layer_obj *objs;
   bool top_is_upper;          /* objs[0] is in the upper layer */
+  bool parent_merged;         /* the directory of the slot has lower
+				 layers */
 
   /* Filled by the caller for a visible directory before plan_rmdir or
      plan_rename: the merged listing is empty, and the upper directory
@@ -151,6 +155,9 @@ enum step_op
   ST_GUARD_SET,               /* publish the guard for .guard             */
   ST_GUARD_CLEAR,
   ST_RESTORE_TIMES,           /* put .dir's times back (Linux C17)        */
+  ST_SET_TIMES,               /* the attrs' times again, on .obj: a
+				 directory's own times change when it is
+				 moved to another parent                  */
   ST_PURGE_WORK,              /* empty and remove staging/.name: deletes
 				 only whiteouts and the marker            */
 };
@@ -251,7 +258,7 @@ struct txn_env
      needed, and made anew when the filesystem refuses another link.  */
   struct upper_obj whiteout, marker;
   uint64_t nonce;             /* in staging names; differs per mount */
-  unsigned counter;
+  atomic_uint counter;
   bool failed;                /* an undo failed: no more writes */
 };
 
@@ -329,8 +336,9 @@ error_t txn_recover (struct mut *m, struct txn_env *env,
    an unnamed file takes the mode it was made with and can be linked; a
    link with LINK_EXCL refuses an existing name; LINK_REPLACE swaps out
    a file and a whiteout and refuses a directory; a 0:0 character device
-   can be made and stats as one; a directory moves into upper with excl
-   and back, and is refused over a whiteout.  Returns 0, or an error
+   can be made and stats as one; a directory moves to another parent
+   with excl and back, replaces an empty directory, and is refused over
+   a whiteout.  Returns 0, or an error
    with *WHAT naming the primitive that failed.  Leaves nothing behind.  */
 error_t txn_selftest (struct mut *m, struct txn_env *env, const char **what);
 

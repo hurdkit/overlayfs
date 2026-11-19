@@ -61,4 +61,23 @@ struct ino_intern
 error_t ino_intern_get (struct ino_intern *t, unsigned shift, uint8_t layer,
 			uint64_t real_ino, ovl_ino_t *ino);
 
+/* ---- the origin map ----
+
+   A copied-up object keeps the inode number it had in its lower layer.
+   The map goes from the copy's inode number in upper to that number.
+   32 bytes per entry; an entry is removed when the copy is.  The
+   generation tells a later object that reuses the number apart.  */
+struct ino_origin
+{
+  struct ino_origin_ent **buckets;
+  size_t nbuckets;            /* 0 or a power of two */
+  size_t count;
+};
+
+error_t ino_origin_put (struct ino_origin *t, uint64_t real_ino,
+			uint32_t gen, ovl_ino_t ino);
+bool ino_origin_get (const struct ino_origin *t, uint64_t real_ino,
+		     ovl_ino_t *ino, uint32_t *gen);
+void ino_origin_del (struct ino_origin *t, uint64_t real_ino);
+
 #endif /* OVL_INO_H */

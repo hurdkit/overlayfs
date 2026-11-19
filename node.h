@@ -53,9 +53,10 @@
    the topmost object of the name; for a merged directory that is its
    upper directory.  See ino.h for the packing.
 
-   Stage 2 keeps st_ino across copy-up with an origin map
-   (upper real_ino -> the number the node had), which ino_of will
-   consult for layer 0.
+   st_ino survives copy-up through the origin map (upper real_ino and
+   generation -> the number the object had), which ino_of consults for
+   layer 0.  An entry lives until the upper object is removed through
+   the overlay, or until its number is seen with another generation.
 
    NODE STATE MACHINE
    ==================
@@ -83,10 +84,10 @@
 
    Born states, from a lookup verdict: V_NONDIR in a lower -> F_LOWER;
    V_NONDIR in upper -> F_UPPER; V_DIR without upper -> D_LOWER; with
-   upper and lowers -> D_MERGED; upper alone -> D_UPPER.  Stage 1 has no
-   transition.  Stage 2 adds F_LOWER -> F_UPPER and D_LOWER -> D_MERGED
-   (copy-up), detaching, and rename of D_UPPER; never a transition back
-   to a LOWER state.
+   upper and lowers -> D_MERGED; upper alone -> D_UPPER.  Transitions:
+   F_LOWER -> F_UPPER and D_LOWER -> D_MERGED (copy-up), detaching,
+   attaching a dir_mkfile node, and rename of D_UPPER; never a
+   transition back to a LOWER state.
 
    MEMORY
    ======
@@ -167,11 +168,19 @@ struct netnode
   struct layer_io io_rd;      /* O_READ */
   struct layer_io io_rw;      /* O_READ|O_WRITE, upper only (stage 2) */
 
-  bool cu_busy;               /* (stage 2) a copy-up of this node is
-				 running */
+  bool cu_busy;               /* a copy-up of this node is running;
+				 protected by cu_lock (copyup.c) */
+  bool fresh;                 /* made by dir_mkfile and never linked: the
+				 one kind of detached node that may get
+				 a name */
+  /* S_IFSOCK with a passive record: whether the record is exactly
+     /hurd/ifsock (io.c).  0 unknown, 1 yes, 2 no.  */
+  uint8_t ifsock_record;
 
-  /* F_LOWER: exactly 1.  D_LOWER, D_MERGED: 1..nlower, top first.
-     F_UPPER, D_UPPER: 0.  */
+  /* The lower objects the node was made from, top first: 1 for a
+     non-directory born F_LOWER, 1..nlower for a directory born D_LOWER
+     or D_MERGED, 0 otherwise.  The ports stay until netfs_node_norefs;
+     after copy-up of a file the state says they are no longer used.  */
   unsigned nlower;
   struct layer_obj lowers[];
 };
@@ -256,8 +265,90 @@ void node_set_detached (struct node *np);
 /* Stat the real object and node_set_stat.  NP locked.  */
 error_t node_refresh_stat (struct node *np);
 
-/* Open io_rd if not open yet.  NP locked.  EROFS for O_WRITE.  */
+/* A port with MODES on the real object, opened on first use.  NP
+   locked.  O_WRITE needs an upper object; every open for writing copied
+   the file up, so EBADF without one means a caller skipped that.  */
 error_t node_io (struct node *np, int modes, const struct layer_io **io);
+
+/* ---- the mutation lock (overlayfs.h, RULE M and RULE N2) ---- */
+
+struct mut;                   /* proof that mut_lock is held */
+
+/* Take mut_lock.  HELD is the one node lock the caller holds, or NULL;
+   it is unlocked first.  Everything the caller knew about HELD must be
+   read again afterwards.  */
+struct mut *mut_enter (struct node *held);
+
+/* Lock up to four nodes.  NULL entries and duplicates are skipped.  The
+   order is a node before its ancestors (files first, then directories
+   by the length of their parent chain, then by address), and the
+   holder never waits for one node lock while it holds another: if a
+   lock is taken it lets go of all, waits for that one, and starts
+   again.  So no order another thread uses can deadlock with it.  */
+void mut_lock_nodes (struct mut *m, struct node *nodes[], unsigned n);
+void mut_unlock_nodes (struct mut *m, struct node *nodes[], unsigned n);
+
+/* Release mut_lock, give back the references and names the transitions
+   put aside, then lock RELOCK if not NULL (libnetfs expects some
+   callbacks to return with their node locked).  */
+void mut_exit (struct mut *m, struct node *relock);
+
+/* ---- finding nodes without asking the layers ---- */
+
+/* The live node of the object that slot probe found under NAME in DIR,
+   with a new reference, or NULL.  IN_UPPER and ST describe the visible
+   object.  */
+struct node *node_find_child (struct mut *m, struct node *dir,
+			      const char *name, bool in_upper,
+			      const struct ovl_stat *st);
+
+/* The directories from the root down to DIR as "a/b/c" in BUF, for the
+   guard record.  ENAMETOOLONG if it does not fit.  */
+error_t node_path (struct mut *m, struct node *dir, char *buf, size_t size);
+
+/* Whether ANCESTOR is DIR or one of its ancestors.  */
+bool node_is_within (struct mut *m, struct node *dir, struct node *ancestor);
+
+/* ---- transitions.  Caller: mut_lock, NP locked, and for a node that
+   has a name the directory of that name locked too, from the commit
+   step to here, so that no lookup sees the new layer state under the
+   old key. ---- */
+
+/* F_LOWER -> F_UPPER or D_LOWER -> D_MERGED.  UP is the upper object,
+   whose reference moves into the node, and ST its stat.  Rekeys unless
+   the node is detached, bumps gen, closes the io ports.  KEEP_INO
+   records the origin so that st_ino stays; false for a lower file with
+   several links, whose other names are now another file.  */
+void node_adopt_upper (struct mut *m, struct node *np, struct upper_obj *up,
+		       const struct ovl_stat *st, bool keep_ino);
+
+/* The last name of NP is gone: out of the index, detached.  */
+void node_detach (struct mut *m, struct node *np);
+
+/* A detached F_UPPER node made by node_new_upper got its first name.  */
+void node_attach (struct mut *m, struct node *np);
+
+/* A D_UPPER directory moved.  Takes a reference on NEWPARENT; the old
+   parent's is given back by mut_exit.  */
+error_t node_reparent (struct mut *m, struct node *np,
+		       struct node *newparent, const char *newname);
+
+/* A new F_UPPER node for a file the overlay just made in upper, with no
+   name yet: detached, in no index.  UP's reference moves into the node.
+   Returned with one reference, not locked.  Needs no lock.  */
+error_t node_new_upper (struct upper_obj *up, const struct ovl_stat *st,
+			struct node **np);
+
+/* The overlay changed the type of locked NP's object (a symlink, device,
+   fifo or socket is made from a plain file by a translator record).  */
+void node_retype (struct node *np, const struct ovl_stat *st);
+
+/* The upper object with inode number REAL_INO is gone for good.  */
+void node_origin_forget (uint64_t real_ino);
+
+/* A listing saw the upper object REAL_INO with generation GEN.  Drops
+   an origin recorded for an earlier object of that number.  */
+void node_origin_check (uint64_t real_ino, uint32_t gen);
 
 /* ---- lock rank (overlayfs.h, RULE N1) ---- */
 

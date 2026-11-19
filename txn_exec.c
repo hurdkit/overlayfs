@@ -90,6 +90,7 @@ slot_probe (const struct layer_obj *layers, unsigned n, bool have_upper,
       if (!merge_feed (low, &p))
 	break;
     }
+  s->parent_merged = n > (have_upper ? 1u : 0u);
   s->upper = upper_slot_of (up.kind);
   s->lower_positive = low->kind != V_NEGATIVE;
 
@@ -210,6 +211,11 @@ static error_t
 link_whiteout (struct mut *m, struct txn_env *env, struct upper_obj *dir,
 	       const char *name, enum link_mode mode)
 {
+#ifdef OVL_RED_NO_WHITEOUT
+  /* A broken build for proving the guest test: no whiteout is ever
+     made, so a removed lower name comes back.  */
+  return mode == LINK_REPLACE ? layer_unlink (m, dir, name) : 0;
+#endif
   return link_shared (m, env, &env->whiteout, true, dir, name, mode);
 }
 
@@ -629,6 +635,14 @@ run_step (struct mut *m, struct txn_env *env, const struct step *s,
 	  (void) layer_utimens (dir, &atime, &mtime);
 	}
       return 0;
+    case ST_SET_TIMES:
+      if (a->attrs->set_times)
+	{
+	  struct timespec atime = { a->attrs->atime_s, a->attrs->atime_ns };
+	  struct timespec mtime = { a->attrs->mtime_s, a->attrs->mtime_ns };
+	  (void) layer_utimens (obj, &atime, &mtime);
+	}
+      return 0;
     case ST_PURGE_WORK:
       (void) purge_staged (m, env, name, NULL);
       return 0;
@@ -686,7 +700,8 @@ txn_run (struct mut *m, struct txn_env *env, const struct plan *p,
       a->guard_set = false;
       for (unsigned t = 0; t < 2; t++)
 	snprintf (a->tmp_name[t], sizeof a->tmp_name[t], "#%016llx-%u",
-		  (unsigned long long) env->nonce, env->counter++);
+		  (unsigned long long) env->nonce,
+		  atomic_fetch_add (&env->counter, 1));
     }
 
   for (i = first; i < end; i++)
@@ -730,7 +745,7 @@ selftest_steps (struct mut *m, struct txn_env *env, struct upper_obj *dir,
 		const char **what)
 {
   struct upper_obj file = { { 0, 0 } }, wh = { { 0, 0 } }, sub = { { 0, 0 } };
-  struct upper_obj sub2 = { { 0, 0 } };
+  struct upper_obj sub2 = { { 0, 0 } }, other = { { 0, 0 } };
   struct probe p;
   error_t err;
 
@@ -771,14 +786,20 @@ selftest_steps (struct mut *m, struct txn_env *env, struct upper_obj *dir,
   *what = "renaming a directory over a whiteout must fail";
   err = layer_rename (m, dir, "d", dir, "w", false);
   EXPECT (*what, err != 0 && KIND ("w") == PR_WHITEOUT && KIND ("d") == PR_DIR);
-  STEP ("moving a directory out of the work directory",
-	layer_rename (m, dir, "d", &env->upper_root, SELFTEST_DIR, true));
-  *what = "an exclusive rename over an existing name must fail";
+  /* Upper and work are one filesystem, so a move between two
+     directories here stands for the move between them; the upper
+     directory itself is not touched.  */
+  STEP ("making a second parent", layer_mkdir (m, dir, "o", 0700, &other));
+  STEP ("moving a directory to another parent",
+	layer_rename (m, dir, "d", &other, "d", true));
   STEP ("making a second directory", layer_mkdir (m, dir, "d", 0700, &sub2));
-  err = layer_rename (m, dir, "d", &env->upper_root, SELFTEST_DIR, true);
+  *what = "an exclusive rename over an existing name must fail";
+  err = layer_rename (m, dir, "d", &other, "d", true);
   EXPECT (*what, err == EEXIST);
-  STEP ("moving a directory back into the work directory",
-	layer_rename (m, &env->upper_root, SELFTEST_DIR, dir, "e", true));
+  STEP ("moving a directory back", layer_rename (m, &other, "d", dir, "e",
+						 true));
+  STEP ("renaming a directory over an empty directory",
+	layer_rename (m, dir, "e", dir, "d", false));
   STEP ("renaming a file over a whiteout",
 	layer_rename (m, dir, "f", dir, "w", false));
   EXPECT ("a rename over a whiteout must leave the file",
@@ -802,6 +823,8 @@ selftest_steps (struct mut *m, struct txn_env *env, struct upper_obj *dir,
     layer_put (&sub.o);
   if (sub2.o.handle)
     layer_put (&sub2.o);
+  if (other.o.handle)
+    layer_put (&other.o);
   return err;
 }
 
@@ -810,6 +833,7 @@ txn_selftest (struct mut *m, struct txn_env *env, const char **what)
 {
   static const char *const leftovers[] = { "f", "w", "x" };
   struct upper_obj dir;
+  struct probe inner;
   error_t err, cleanup = 0;
 
   *what = "making a directory in the work directory";
@@ -829,7 +853,16 @@ txn_selftest (struct mut *m, struct txn_env *env, const char **what)
     }
   (void) layer_rmdir (m, &dir, "d");
   (void) layer_rmdir (m, &dir, "e");
-  (void) layer_rmdir (m, &env->upper_root, SELFTEST_DIR);
+  layer_probe (&dir.o, "o", false, &inner);
+  if (inner.kind == PR_DIR)
+    {
+      struct upper_obj other = { inner.obj };
+      (void) layer_rmdir (m, &other, "d");
+      layer_put (&other.o);
+    }
+  else if (inner.kind == PR_NONDIR)
+    layer_put (&inner.obj);
+  (void) layer_rmdir (m, &dir, "o");
   layer_put (&dir.o);
   if (!cleanup)
     cleanup = layer_rmdir (m, &env->staging, SELFTEST_DIR);

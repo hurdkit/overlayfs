@@ -23,12 +23,15 @@ BUGADDR = -Wl,-u,argp_program_bug_address -l:libhurdbugaddr.a
 # The modules with no Hurd header in them.  `make check` builds them
 # with the host compiler too.
 PURE = merge.c wire.c ino.c
-SRCS = main.c node.c lookup.c readdir.c io.c layer_hurd.c $(PURE)
-HDRS = overlayfs.h layer.h merge.h ino.h node.h open.h stats.h protid.h
+TXN = txn_plan.c txn_exec.c
+SRCS = main.c node.c lookup.c readdir.c io.c copyup.c mutate.c \
+       layer_hurd.c $(TXN) $(PURE)
+HDRS = overlayfs.h layer.h merge.h ino.h node.h open.h stats.h protid.h \
+       txn.h copyup.h
 STUBS = fs_S.h io_S.h ifsock_S.h
 OBJS = $(SRCS:.c=.o)
 
-all: overlayfs overlayfs.static
+all: overlayfs overlayfs.static overlayfs-fault.static
 
 # The dynamic link names libhurduser and libmachuser because the
 # overlay calls RPC stubs from them directly, and GNU ld does not
@@ -49,6 +52,23 @@ overlayfs.stats: $(SRCS) $(HDRS) $(STUBS)
 	    -L$(HURD_PREFIX)/lib $(BUGADDR) $(SRCS) -o $@ \
 	    -Wl,--start-group $(LIBS:%=-l%) $(LDLIBS) -Wl,--end-group
 
+# The same sources with the fault hook, for the fault sweep of the
+# guest test.  OVERLAYFS_FAULT=fail:N makes the Nth layer mutation after
+# the mount fail; exit:N exits there.  overlayfs.static has no hook.
+overlayfs-fault.static: $(SRCS) $(HDRS) $(STUBS)
+	$(CC) $(CFLAGS) $(OVERLAYFS_CFLAGS) -DOVL_FAULT -static \
+	    -L$(HURD_PREFIX)/lib $(BUGADDR) $(SRCS) -o $@ \
+	    -Wl,--start-group $(LIBS:%=-l%) $(LDLIBS) -Wl,--end-group
+
+# Two builds that are wrong on purpose, to see the guest test fail:
+# one never copies up, one never makes a whiteout.  Not products.
+overlayfs-red-nocopyup.static overlayfs-red-nowhiteout.static: \
+overlayfs-red-%.static: $(SRCS) $(HDRS) $(STUBS)
+	$(CC) $(CFLAGS) $(OVERLAYFS_CFLAGS) \
+	    -D$(if $(filter nocopyup,$*),OVL_RED_NO_COPYUP,OVL_RED_NO_WHITEOUT) \
+	    -static -L$(HURD_PREFIX)/lib $(BUGADDR) $(SRCS) -o $@ \
+	    -Wl,--start-group $(LIBS:%=-l%) $(LDLIBS) -Wl,--end-group
+
 # Prototypes of the libnetfs RPC routines the overlay replaces.
 %_S.h: mig-mutate.h
 	echo '#include <hurd/$*.defs>' | $(MIG) -n -cc '$(CC) -E -x c' \
@@ -67,7 +87,6 @@ tests/check: tests/check.c $(PURE) overlayfs.h layer.h merge.h ino.h
 	    -fsanitize=address,undefined -I. tests/check.c $(PURE) -o $@
 
 # The planners and the executor against the in-memory layer.
-TXN = txn_plan.c txn_exec.c
 tests/crash: tests/crash.c tests/layer_model.c tests/layer_model.h $(TXN) \
 	     merge.c txn.h overlayfs.h layer.h merge.h
 	$(HOSTCC) -std=gnu11 -Wall -Wextra -g -O2 -D_GNU_SOURCE \
@@ -76,6 +95,8 @@ tests/crash: tests/crash.c tests/layer_model.c tests/layer_model.h $(TXN) \
 
 clean:
 	rm -f $(OBJS) $(STUBS) overlayfs overlayfs.static overlayfs.stats \
+	    overlayfs-fault.static overlayfs-red-nocopyup.static \
+	    overlayfs-red-nowhiteout.static \
 	    tests/check tests/crash
 
 .PHONY: all check clean

@@ -108,3 +108,92 @@ ino_intern_get (struct ino_intern *t, unsigned shift, uint8_t layer,
   ino->v = ((uint64_t) e->id << shift) | tag;
   return 0;
 }
+
+/* ---- the origin map ---- */
+
+struct ino_origin_ent
+{
+  struct ino_origin_ent *next;
+  uint64_t real_ino;
+  ovl_ino_t ino;
+  uint32_t gen;
+};
+
+static size_t
+origin_bucket (const struct ino_origin *t, uint64_t real_ino)
+{
+  return (real_ino * 0x9e3779b97f4a7c15ull >> 32) & (t->nbuckets - 1);
+}
+
+static struct ino_origin_ent **
+origin_find (const struct ino_origin *t, uint64_t real_ino)
+{
+  struct ino_origin_ent **link = &t->buckets[origin_bucket (t, real_ino)];
+  while (*link && (*link)->real_ino != real_ino)
+    link = &(*link)->next;
+  return link;
+}
+
+bool
+ino_origin_get (const struct ino_origin *t, uint64_t real_ino,
+		ovl_ino_t *ino, uint32_t *gen)
+{
+  if (t->count == 0)
+    return false;
+  struct ino_origin_ent *e = *origin_find (t, real_ino);
+  if (!e)
+    return false;
+  *ino = e->ino;
+  *gen = e->gen;
+  return true;
+}
+
+void
+ino_origin_del (struct ino_origin *t, uint64_t real_ino)
+{
+  if (t->count == 0)
+    return;
+  struct ino_origin_ent **link = origin_find (t, real_ino), *e = *link;
+  if (!e)
+    return;
+  *link = e->next;
+  free (e);
+  t->count--;
+}
+
+error_t
+ino_origin_put (struct ino_origin *t, uint64_t real_ino, uint32_t gen,
+		ovl_ino_t ino)
+{
+  struct ino_origin_ent *e;
+
+  ino_origin_del (t, real_ino);
+  if (t->count >= t->nbuckets)
+    {
+      size_t n = t->nbuckets ? t->nbuckets * 2 : 64;
+      struct ino_origin_ent **b = calloc (n, sizeof *b);
+      struct ino_origin old = *t;
+      if (!b)
+	return ENOMEM;
+      t->buckets = b;
+      t->nbuckets = n;
+      for (size_t i = 0; i < old.nbuckets; i++)
+	for (struct ino_origin_ent *next; (e = old.buckets[i]); )
+	  {
+	    next = e->next;
+	    old.buckets[i] = next;
+	    e->next = b[origin_bucket (t, e->real_ino)];
+	    b[origin_bucket (t, e->real_ino)] = e;
+	  }
+      free (old.buckets);
+    }
+  if (!(e = malloc (sizeof *e)))
+    return ENOMEM;
+  e->real_ino = real_ino;
+  e->gen = gen;
+  e->ino = ino;
+  e->next = t->buckets[origin_bucket (t, real_ino)];
+  t->buckets[origin_bucket (t, real_ino)] = e;
+  t->count++;
+  return 0;
+}

@@ -523,6 +523,33 @@ test_ino (void)
   free (table.slots);
 }
 
+static void
+test_origin (void)
+{
+  struct ino_origin t = { 0 };
+  ovl_ino_t ino;
+  uint32_t gen;
+
+  CHECK (!ino_origin_get (&t, 5, &ino, &gen), "empty map answers");
+  for (uint64_t i = 1; i <= 5000; i++)
+    CHECK (ino_origin_put (&t, i * 7, i, (ovl_ino_t) { i + 100 }) == 0,
+	   "put %llu", (unsigned long long) i);
+  CHECK (t.count == 5000, "count %zu", t.count);
+  for (uint64_t i = 1; i <= 5000; i++)
+    CHECK (ino_origin_get (&t, i * 7, &ino, &gen) && ino.v == i + 100
+	   && gen == i, "get %llu", (unsigned long long) i);
+  CHECK (!ino_origin_get (&t, 8, &ino, &gen), "a number never put answers");
+  CHECK (ino_origin_put (&t, 7, 99, (ovl_ino_t) { 1 }) == 0
+	 && t.count == 5000 && ino_origin_get (&t, 7, &ino, &gen)
+	 && ino.v == 1 && gen == 99, "a second put replaces the first");
+  for (uint64_t i = 1; i <= 5000; i++)
+    ino_origin_del (&t, i * 7);
+  ino_origin_del (&t, 7);
+  CHECK (t.count == 0 && !ino_origin_get (&t, 14, &ino, &gen),
+	 "entries left after deleting all");
+  free (t.buckets);
+}
+
 int
 main (void)
 {
@@ -530,12 +557,13 @@ main (void)
   test_dirsnap ();
   test_wire ();
   test_ino ();
+  test_origin ();
   if (failures)
     {
       fprintf (stderr, "%d checks failed\n", failures);
       return 1;
     }
   puts ("check: merge rules, directory snapshots, dirent parser "
-	"(100000 fuzzed buffers), inode numbers: ok");
+	"(100000 fuzzed buffers), inode numbers, origin map: ok");
   return 0;
 }

@@ -28,12 +28,19 @@
 #include <hurd/fs.h>
 #include <hurd/ifsock.h>
 #include <hurd/io.h>
+#include <hurd/paths.h>
+#include <hurd/signal.h>
 #include <limits.h>
 #include <mach.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <sys/statfs.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <time.h>
+#include <unistd.h>
 
 /* st_fsid of each layer root.  Written by layer_open_root before the
    server loop starts.  */
@@ -499,14 +506,22 @@ layer_map (const struct layer_io *io, uintptr_t *rdobj, uintptr_t *wrobj)
   return err;
 }
 
+/* The one place a layer lookup may cross a translator: a socket whose
+   layer does not serve ifsock_getsockaddr itself keeps the address in
+   the /hurd/ifsock translator on the layer's node, so the node is
+   reopened without O_NOTRANS and that translator is asked.  */
 error_t
 layer_getsockaddr (const struct layer_obj *obj, uintptr_t *addr)
 {
-  mach_port_t port = MACH_PORT_NULL;
+  mach_port_t port = MACH_PORT_NULL, sock;
   error_t err;
 
+  err = lookup_one (obj->handle, "", 0, &sock);
+  if (err)
+    return err;
   OVL_COUNT (rpc_other);
-  err = layer_err (ifsock_getsockaddr (obj->handle, &port));
+  err = layer_err (ifsock_getsockaddr (sock, &port));
+  port_drop (sock);
   if (!err)
     *addr = port;
   return err;
@@ -517,4 +532,388 @@ layer_statfs (const struct layer_obj *obj, void *statfs_buf)
 {
   OVL_COUNT (rpc_other);
   return layer_err (file_statfs (obj->handle, statfs_buf));
+}
+
+/* ---- changing the upper layer ---- */
+
+_Static_assert (sizeof OVL_REC_SYMLINK == sizeof _HURD_SYMLINK
+		&& sizeof OVL_REC_CHRDEV == sizeof _HURD_CHRDEV
+		&& sizeof OVL_REC_BLKDEV == sizeof _HURD_BLKDEV
+		&& sizeof OVL_REC_FIFO == sizeof _HURD_FIFO
+		&& sizeof OVL_REC_IFSOCK == sizeof _HURD_IFSOCK,
+		"layer.h names the translators of hurd/paths.h");
+
+#ifdef OVL_FAULT
+static atomic_bool fault_armed;
+
+void
+layer_fault_arm (void)
+{
+  atomic_store (&fault_armed, true);
+}
+
+error_t
+layer_fault_gate (const char *step_name)
+{
+  static atomic_uint count;
+  static atomic_int at = -1;
+  static bool exits;
+
+  if (!atomic_load (&fault_armed))
+    return 0;
+  if (atomic_load (&at) < 0)
+    {
+      const char *spec = getenv ("OVERLAYFS_FAULT");
+      int n = 0;
+      if (spec && strncmp (spec, "exit:", 5) == 0)
+	exits = true;
+      if (spec && (exits || strncmp (spec, "fail:", 5) == 0))
+	n = atoi (spec + 5);
+      atomic_store (&at, n > 0 ? n : 0);
+    }
+  if ((int) (atomic_fetch_add (&count, 1) + 1) != atomic_load (&at))
+    return 0;
+  fprintf (stderr, "overlayfs: OVERLAYFS_FAULT fired: %s at layer mutation "
+	   "%d (%s)\n", exits ? "exit" : "fail", atomic_load (&at), step_name);
+  fflush (stderr);
+  if (exits)
+    _exit (77);
+  return EIO;
+}
+#endif
+
+static error_t
+write_all (mach_port_t port, off_t off, const char *buf, size_t len)
+{
+  while (len > 0)
+    {
+      vm_size_t done = 0;
+      error_t err = layer_fault_gate ("io_write");
+      if (!err)
+	{
+	  OVL_COUNT (rpc_other);
+	  err = layer_err (io_write (port, (char *) buf, len, off, &done));
+	}
+      if (err)
+	return err;
+      if (done == 0 || done > len)
+	return EIO;
+      buf += done;
+      off += done;
+      len -= done;
+    }
+  return 0;
+}
+
+error_t
+layer_write (const struct layer_io *io, off_t off, size_t *len,
+	     const void *buf)
+{
+  vm_size_t done = 0;
+  error_t err = layer_fault_gate ("io_write");
+  if (err)
+    return err;
+  OVL_COUNT (rpc_other);
+  err = layer_err (io_write (io->handle, (char *) buf, *len, off, &done));
+  if (!err && done > *len)
+    err = EIO;
+  if (!err)
+    *len = done;
+  return err;
+}
+
+error_t
+layer_set_size (const struct layer_io *io, off_t size)
+{
+  error_t err = layer_fault_gate ("file_set_size");
+  if (err)
+    return err;
+  OVL_COUNT (rpc_other);
+  return layer_err (file_set_size (io->handle, size));
+}
+
+error_t
+layer_chmod (struct upper_obj *obj, uint32_t mode)
+{
+  error_t err = layer_fault_gate ("file_chmod");
+  if (err)
+    return err;
+  OVL_COUNT (rpc_other);
+  return layer_err (file_chmod (obj->o.handle, mode & 07777));
+}
+
+error_t
+layer_chown (struct upper_obj *obj, uint32_t uid, uint32_t gid)
+{
+  error_t err = layer_fault_gate ("file_chown");
+  if (err)
+    return err;
+  OVL_COUNT (rpc_other);
+  return layer_err (file_chown (obj->o.handle, uid, gid));
+}
+
+error_t
+layer_chauthor (struct upper_obj *obj, uint32_t author)
+{
+  error_t err = layer_fault_gate ("file_chauthor");
+  if (err)
+    return err;
+  OVL_COUNT (rpc_other);
+  return layer_err (file_chauthor (obj->o.handle, author));
+}
+
+error_t
+layer_utimens (struct upper_obj *obj, const struct timespec *atime,
+	       const struct timespec *mtime)
+{
+  static const struct timespec omit = { 0, UTIME_OMIT };
+  error_t err = layer_fault_gate ("file_utimens");
+  if (err)
+    return err;
+  OVL_COUNT (rpc_other);
+  err = file_utimens (obj->o.handle, atime ? *atime : omit,
+		      mtime ? *mtime : omit);
+  if (err == MIG_BAD_ID || err == EOPNOTSUPP)
+    {
+      /* A filesystem from before file_utimens: microseconds, and -1
+	 for a time to leave alone.  */
+      time_value_t a = { 0, -1 }, m = { 0, -1 };
+      if (atime)
+	a = (time_value_t) { atime->tv_sec, atime->tv_nsec / 1000 };
+      if (mtime)
+	m = (time_value_t) { mtime->tv_sec, mtime->tv_nsec / 1000 };
+      if (!atime || !mtime)
+	{
+	  /* -1 there means "now", so the other time is read back.  */
+	  io_statbuf_t st;
+	  err = stat_port (obj->o.handle, &st);
+	  if (err)
+	    return err;
+	  if (!atime)
+	    a = (time_value_t) { st.st_atim.tv_sec, st.st_atim.tv_nsec / 1000 };
+	  if (!mtime)
+	    m = (time_value_t) { st.st_mtim.tv_sec, st.st_mtim.tv_nsec / 1000 };
+	}
+      err = file_utimes (obj->o.handle, a, m);
+    }
+  return layer_err (err);
+}
+
+error_t
+layer_chflags (struct upper_obj *obj, uint16_t flags)
+{
+  error_t err = layer_fault_gate ("file_chflags");
+  if (err)
+    return err;
+  OVL_COUNT (rpc_other);
+  return layer_err (file_chflags (obj->o.handle, flags));
+}
+
+error_t
+layer_set_translator (struct upper_obj *obj, const char *argz,
+		      size_t argz_len)
+{
+  error_t err = layer_fault_gate ("file_set_translator");
+  if (err)
+    return err;
+  OVL_COUNT (rpc_other);
+  return layer_err (file_set_translator (obj->o.handle, FS_TRANS_SET, 0, 0,
+					 (char *) argz, argz_len,
+					 MACH_PORT_NULL,
+					 MACH_MSG_TYPE_COPY_SEND));
+}
+
+error_t
+layer_sync (const struct layer_obj *obj, bool wait)
+{
+  OVL_COUNT (rpc_other);
+  return layer_err (file_sync (obj->handle, wait, 0));
+}
+
+error_t
+layer_syncfs (const struct layer_obj *root, bool wait)
+{
+  OVL_COUNT (rpc_other);
+  /* Without the children: the overlay is itself a child translator of
+     the filesystem that holds upper, and would be asked to sync while
+     it waits here.  */
+  return layer_err (file_syncfs (root->handle, wait, 0));
+}
+
+error_t
+layer_mkfile (struct upper_obj *dir, uint32_t mode, struct upper_obj *out)
+{
+  mach_port_t port = MACH_PORT_NULL;
+  error_t err = layer_fault_gate ("dir_mkfile");
+  if (err)
+    return err;
+  OVL_COUNT (rpc_other);
+  err = layer_err (dir_mkfile (dir->o.handle, O_NOTRANS, mode & 07777,
+			       &port));
+  if (!err && !MACH_PORT_VALID (port))
+    err = EIO;
+  if (err)
+    return err;
+  out->o.handle = port;
+  out->o.layer = OVL_UPPER;
+  return 0;
+}
+
+#define COPY_CHUNK (1u << 20)
+#define COPY_BLOCK 4096u
+
+static bool
+all_zero (const char *buf, size_t len)
+{
+  return len == 0 || (buf[0] == 0 && memcmp (buf, buf + 1, len - 1) == 0);
+}
+
+error_t
+layer_copy_data (const struct layer_obj *src, struct upper_obj *dst,
+		 uint64_t size)
+{
+  struct layer_io in = { 0, 0 }, out = { 0, 0 };
+  char *buf = malloc (COPY_CHUNK);
+  error_t err = buf ? 0 : ENOMEM;
+  uint64_t off = 0;
+
+  if (!err)
+    err = layer_io_open (src, O_READ, &in);
+  if (!err)
+    err = layer_io_open (&dst->o, O_WRITE, &out);
+  while (!err && off < size)
+    {
+      size_t got = size - off < COPY_CHUNK ? size - off : COPY_CHUNK;
+
+      if (hurd_check_cancel ())
+	{
+	  err = EINTR;
+	  break;
+	}
+      err = layer_read (&in, off, &got, buf);
+      if (!err && got == 0)
+	/* Shorter than its stat said: a lower changed underneath.  */
+	err = EIO;
+      /* Runs of blocks that hold data are written; a block of zeros is
+	 left as a hole.  */
+      for (size_t at = 0, run; !err && at < got; at += run)
+	{
+	  bool hole = true;
+	  for (run = 0; at + run < got; run += COPY_BLOCK)
+	    {
+	      size_t n = got - at - run < COPY_BLOCK ? got - at - run
+		: COPY_BLOCK;
+	      bool zero = all_zero (buf + at + run, n);
+	      if (run == 0)
+		hole = zero;
+	      else if (zero != hole)
+		break;
+	    }
+	  if (run > got - at)
+	    run = got - at;
+	  if (!hole)
+	    err = write_all (out.handle, off + at, buf + at, run);
+	}
+      off += got;
+    }
+  /* The size also covers a hole at the end.  */
+  if (!err)
+    err = layer_set_size (&out, size);
+  layer_io_close (&in);
+  layer_io_close (&out);
+  free (buf);
+  return err;
+}
+
+error_t
+layer_lock_exclusive (const struct layer_obj *obj)
+{
+  mach_port_t port;
+  /* The lock belongs to the open, and file_lock wants an open with an
+     access mode.  The port is kept for the life of the translator.  */
+  error_t err = lookup_one (obj->handle, "", O_READ | O_NOTRANS, &port);
+  if (err)
+    return err;
+  OVL_COUNT (rpc_other);
+  err = layer_err (file_lock (port, LOCK_EX | LOCK_NB));
+  if (err)
+    port_drop (port);
+  return err;
+}
+
+error_t
+layer_link (struct mut *m, struct upper_obj *dir, const char *name,
+	    struct upper_obj *obj, enum link_mode mode)
+{
+  error_t err = layer_fault_gate ("dir_link");
+  (void) m;
+  if (err)
+    return err;
+  OVL_COUNT (rpc_other);
+  return layer_err (dir_link (dir->o.handle, obj->o.handle, (char *) name,
+			      mode == LINK_EXCL));
+}
+
+error_t
+layer_rename (struct mut *m, struct upper_obj *fromdir, const char *from,
+	      struct upper_obj *todir, const char *to, bool excl)
+{
+  error_t err = layer_fault_gate ("dir_rename");
+  (void) m;
+  if (err)
+    return err;
+  OVL_COUNT (rpc_other);
+  return layer_err (dir_rename (fromdir->o.handle, (char *) from,
+				todir->o.handle, (char *) to, excl));
+}
+
+error_t
+layer_unlink (struct mut *m, struct upper_obj *dir, const char *name)
+{
+  error_t err = layer_fault_gate ("dir_unlink");
+  (void) m;
+  if (err)
+    return err;
+  OVL_COUNT (rpc_other);
+  return layer_err (dir_unlink (dir->o.handle, (char *) name));
+}
+
+error_t
+layer_rmdir (struct mut *m, struct upper_obj *dir, const char *name)
+{
+  error_t err = layer_fault_gate ("dir_rmdir");
+  (void) m;
+  if (err)
+    return err;
+  OVL_COUNT (rpc_other);
+  return layer_err (dir_rmdir (dir->o.handle, (char *) name));
+}
+
+error_t
+layer_mkdir (struct mut *m, struct upper_obj *dir, const char *name,
+	     uint32_t mode, struct upper_obj *out)
+{
+  mach_port_t port;
+  struct ovl_stat st;
+  error_t err = layer_fault_gate ("dir_mkdir");
+  (void) m;
+  if (err)
+    return err;
+  OVL_COUNT (rpc_other);
+  err = layer_err (dir_mkdir (dir->o.handle, (char *) name, mode & 07777));
+  if (!err)
+    err = lookup_one (dir->o.handle, name, OBJ_FLAGS, &port);
+  if (err)
+    return err;
+  err = stat_in_layer (port, OVL_UPPER, &st);
+  if (!err && !S_ISDIR (st.mode))
+    err = EIO;
+  if (err)
+    {
+      port_drop (port);
+      return err;
+    }
+  out->o.handle = port;
+  out->o.layer = OVL_UPPER;
+  return 0;
 }

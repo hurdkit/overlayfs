@@ -46,18 +46,26 @@
 			    libnetfs's own netfs_S_dir_lookup does the walk,
 			    symlinks, translators and retries.
      readdir.c   open.h     netfs_S_dir_readdir and the per-open snapshot.
-     io.c        open.h     stat, read, readlink, permissions,
-			    netfs_S_io_map, netfs_S_file_set_size,
-			    netfs_S_ifsock_getsockaddr, statfs, and the
-			    mutators, which all return EROFS in stage 1.
+     io.c        open.h     stat, read, write, attributes, copy-up on
+			    open, netfs_S_io_map, netfs_S_file_set_size,
+			    netfs_S_ifsock_getsockaddr, statfs, sync.
+     copyup.c    copyup.h   copyup_ensure, copyup_ensure_dir, cu_lock.
+     mutate.c    (none)     create, link, unlink, mkdir, rmdir, rename:
+			    probe, check, plan, run, node transitions.
      main.c      (none)     argp, layer resolution before netfs_startup,
-			    mount checks, server loop.
+			    mount checks, recovery, self-test, server loop.
 
-   Stage 2 adds txn_plan.c, txn_exec.c, copyup.c, mutate.c and
-   layer_model.c; their headers are in stage2/.
+   Mutations as data (no libnetfs; built for the host by tests/crash.c
+   against tests/layer_model.c):
 
-   Call depth for any operation is at most three files:
-   shell (lookup.c / io.c / readdir.c) -> node.c -> layer_hurd.c.
+     txn_plan.c  txn.h      Pure planners: slots in, step lists out.
+			    The guard record's encoding.
+     txn_exec.c  txn.h      slot_probe, the plan executor with its undo,
+			    recovery, the mount self-test.
+
+   A read is shell (lookup.c / io.c / readdir.c) -> node.c ->
+   layer_hurd.c.  A write is shell (mutate.c / io.c / copyup.c) ->
+   txn_plan.c -> txn_exec.c -> layer_hurd.c.
 
    LOCK ORDER
    ==========
@@ -65,7 +73,7 @@
    Acquire top to bottom.  A lock may be taken only while holding locks
    that appear above it.
 
-   1. mut_lock        (stage 2) One global mutex.  Serialises every
+   1. mut_lock        One global mutex.  Serialises every
 		      change to the upper and work namespaces, every node
 		      layer-state transition, every change of a node's
 		      parent or name, and the guard record.
@@ -82,13 +90,17 @@
 		      one node lock.  It may wait for an RPC or for a leaf
 		      lock while holding it.  It never waits for another
 		      node lock or for mut_lock.
-		      RULE N2 (stage 2): a thread with mut_lock may hold
-		      several.  It takes them in the order of the tree: a
-		      node before its ancestors, found by walking parent
+		      RULE N2: a thread with mut_lock may hold several.
+		      It takes them in the order of the tree: a node
+		      before its ancestors, found by walking parent
 		      pointers, which mut_lock keeps still; unrelated
 		      nodes by address.  libnetfs itself takes a node and
 		      then its shadow root, an ancestor
-		      (libnetfs/release-peropen.c).
+		      (libnetfs/release-peropen.c).  And it never waits
+		      for one node lock while it holds another
+		      (mut_lock_nodes), so even a shadow root that a
+		      rename moved out from above its node cannot
+		      deadlock with it.
 		      "..": read np->nn->parent under np's lock, take a
 		      reference, unlock np, lock the parent.  Never both.
 		      REFERENCES.  The overlay's own code never drops a
@@ -102,7 +114,8 @@
 		      node, so the drop was not the last one: the dropper
 		      never waits.
 
-   3. cu_lock         (stage 2) Leaf.  Copy-up busy flags.
+   3. cu_lock         Leaf.  Copy-up busy flags.  A waiter holds nothing
+		      else.
 
    4. cache_lock      Leaf.  The node index, the intern table, the
 		      retain ring.  No RPC and no other lock inside.
@@ -122,8 +135,52 @@
    takes a node and then an ancestor.  The one thread with mut_lock
    takes node locks in that same direction, so no cycle can close.
 
+   WHAT EACH libnetfs CALLBACK HOLDS (read from libnetfs; "np" is the
+   node the call is made on, "adopt" means node_lock_adopt, after which
+   the overlay may unlock that node)
+
+   callback                 on entry      on return     the overlay takes
+   attempt_lookup           dir           child         dir, then child; never both
+   validate_stat, read,     np            np            nothing more
+     readlink, report_access
+   check_open_permissions   np            np            adopt; copy-up drops np,
+						        takes mut_lock, relocks np
+   write, set_size, chmod,  np            np            the same
+     chown, chauthor,
+     chflags, utimes,
+     mksymlink, mkdev,
+     set_translator
+   sync, statfs             np            np            nothing more
+   syncfs                   np or nothing same          nothing
+   create_file, mkfile      dir           dir unlocked, adopt, unlock dir, then
+					  new node      mut_lock (create) and the
+					  locked        node locks under it
+   unlink, rmdir, mkdir     dir           dir           adopt, unlock dir,
+						        mut_lock, node locks
+						        under it, relock dir
+   rename, link             nothing       nothing       a lookup and a copy-up of
+						        the source, each with one
+						        node lock; then mut_lock
+						        and node locks under it
+   get_translator           np or nothing same          nothing (reads the atomic
+						        state; lowers[] stay)
+   node_norefs              np            np freed      nothing
+   S_dir_readdir, S_io_map  nothing       nothing       the open's mutex, then np
+   S_file_set_size          nothing       nothing       np; copy-up as above
+   S_ifsock_getsockaddr     nothing       nothing       np
+
+   A callback that arrives with a node lock and needs mut_lock never
+   waits for mut_lock with the node locked: mut_enter and copyup_ensure
+   unlock the node first.  What the callback knew is then stale, and it
+   reads again under mut_lock: the slot is probed in the layers, the
+   child node is found by key, `detached' is read under the node's lock
+   (it changes only under mut_lock), and copyup_ensure loops until the
+   node has an upper object.  Nothing is carried across the gap except
+   the node pointer, which the caller's reference keeps alive.
+
    LOCK-RANK CHECK (every build): a thread-local count of the node locks
-   the overlay's own code holds.  node_lock asserts it is zero.  A
+   the overlay's own code holds.  node_lock asserts it is zero; only
+   mut_lock_nodes takes more than one.  A
    callback that libnetfs enters with a node locked calls
    node_lock_adopt before it unlocks that node or locks another, and
    node_lock_disown before it returns a node locked.  See node.h.  */
@@ -181,7 +238,7 @@ struct ovl_config
 {
   unsigned nlower;            /* >= 1 */
   bool have_upper;            /* layer 0 exists */
-  bool writable;              /* always false in stage 1 */
+  bool writable;              /* an upper that passed the self-test */
   unsigned ino_shift;         /* bits used for the layer tag, see ino.h */
 };
 extern struct ovl_config ovl_config;

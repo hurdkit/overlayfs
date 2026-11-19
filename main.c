@@ -18,6 +18,7 @@
    along with this program; if not, write to the Free Software
    Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111, USA. */
 
+#include "copyup.h"
 #include "ino.h"
 #include "node.h"
 #include "open.h"
@@ -45,8 +46,9 @@ const char *argp_program_version = "overlayfs 0.1";
 static const char doc[] =
   "Show DIR over the directories below it as one tree, as Linux "
   "overlayfs does.  The leftmost --lowerdir is on top.  With --upperdir "
-  "and --workdir the upper directory is on top of them all.  This version "
-  "is read-only: it shows the upper directory and never writes to it.";
+  "and --workdir the upper directory is on top of them all and takes every "
+  "change; the lower directories are never written.  Without them the "
+  "overlay is read-only.";
 
 static const struct argp_option options[] =
 {
@@ -191,6 +193,41 @@ walk_up (struct mount_dir *d)
     error (1, err, "%s: cannot walk to the root", d->path ?: d->what);
 }
 
+static void
+log_work (const char *msg, const char *name)
+{
+  fprintf (stderr, "overlayfs: %s/" OVL_STAGING_NAME "/%s: %s\n", opt_work,
+	   name, msg);
+}
+
+/* Lock upper and work, finish what a crash interrupted, and try the
+   upper filesystem's primitives.  A mount that cannot recover is
+   refused: it would show names that were deleted.  An upper filesystem
+   that fails the self-test is mounted read-only, at once and with the
+   reason, not at the first rmdir.  */
+static void
+prepare_writes (const struct layer_obj *upper, const struct layer_obj *work)
+{
+  struct mut *m = mut_enter (NULL);
+  const char *what = "";
+  error_t err;
+
+  err = txn_mount (m, &ovl_env, upper, work, hash_seed (), log_work);
+  if (err == EWOULDBLOCK)
+    error (1, 0, "--upperdir %s or --workdir %s is in use by another overlay",
+	   opt_upper, opt_work);
+  if (err)
+    error (1, err, "cannot prepare --workdir %s", opt_work);
+
+  err = txn_selftest (m, &ovl_env, &what);
+  if (err)
+    fprintf (stderr, "overlayfs: mounting read-only: the filesystem of "
+	     "--upperdir %s cannot hold an overlay's changes: %s: %s\n",
+	     opt_upper, what, strerror (err));
+  ovl_config.writable = !err;
+  mut_exit (m, NULL);
+}
+
 #ifdef OVL_STATS
 atomic_ulong ovl_counters[OVL_C_MAX];
 
@@ -287,9 +324,13 @@ main (int argc, char **argv)
       error (1, 0, "%s %s is inside the mount point",
 	     dirs[i].what, dirs[i].path);
 
+  if (opt_upper)
+    prepare_writes (&layers[0], &dirs[1].obj);
+
   err = node_make_root (layers, nlayers, &top_st, &netfs_root_node);
   if (err)
     error (1, err, "cannot make the root node");
+  layer_fault_arm ();
 
 #ifdef OVL_STATS
   atexit (print_counters);

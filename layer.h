@@ -285,7 +285,15 @@ error_t layer_mkdir (struct mut *m, struct upper_obj *dir, const char *name,
    code after the gate is the same in both binaries.  */
 #ifdef OVL_FAULT
 error_t layer_fault_gate (const char *step_name);
+/* Start counting.  main.c calls it when the mount is complete, so that
+   N counts the mutations of client operations only.  */
+void layer_fault_arm (void);
 #else
+static inline void
+layer_fault_arm (void)
+{
+}
+
 static inline error_t
 layer_fault_gate (const char *step_name)
 {

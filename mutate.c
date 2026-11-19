@@ -1,0 +1,670 @@
+/* mutate.c - The callbacks that change names: create, link, unlink,
+   mkdir, rmdir, rename.
+
+   Copyright (C) 2026 Free Software Foundation, Inc.
+
+   This file is part of the GNU Hurd.
+
+   The GNU Hurd is free software; you can redistribute it and/or modify it
+   under the terms of the GNU General Public License as published by
+   the Free Software Foundation; either version 2, or (at your option)
+   any later version.
+
+   The GNU Hurd is distributed in the hope that it will be useful, but
+   WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+   General Public License for more details.
+
+   You should have received a copy of the GNU General Public License
+   along with this program; if not, write to the Free Software
+   Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111, USA. */
+
+/* Every mutator has one shape:
+
+     take mut_lock (dropping the node lock libnetfs handed over);
+     open the slots: probe the layers, find the live child node;
+     check the caller against the overlay's view;
+     plan (pure; fails here with the operation's errno);
+     copy the directory chain up;
+     lock the nodes, run the plan, apply the node transitions exactly
+     when the commit step succeeded, unlock;
+     leave mut_lock.
+
+   Nothing here sends an RPC that changes a layer: txn_run does.  */
+
+#include "copyup.h"
+#include "open.h"
+
+#include <fcntl.h>
+#include <hurd/fshelp.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+/* ---- one name in one directory, with its node ---- */
+
+struct mslot
+{
+  struct node *dir;
+  const char *name;
+  struct slot s;
+  struct node *child;         /* the live node of the visible object, with
+				 a reference, or NULL */
+  char *path;                 /* DIR below the upper root, for a guard */
+};
+
+static void
+mslot_close (struct mslot *ms)
+{
+  slot_release (&ms->s);
+  if (ms->child)
+    node_rele (ms->child);
+  free (ms->path);
+  memset (ms, 0, sizeof *ms);
+}
+
+static error_t
+name_ok (const char *name)
+{
+  size_t len = strlen (name);
+  if (len == 0 || strcmp (name, ".") == 0 || strcmp (name, "..") == 0)
+    return EINVAL;
+  if (len > OVL_NAME_MAX)
+    return ENAMETOOLONG;
+  /* The marker's name is the overlay's own.  */
+  if (merge_name_reserved (name, len))
+    return EPERM;
+  return 0;
+}
+
+/* Caller holds mut_lock and no node lock.  The layer state of DIR
+   changes only under mut_lock, so it is read without DIR's lock.  */
+static error_t
+mslot_open (struct mut *m, struct node *dir, const char *name,
+	    struct mslot *ms)
+{
+  unsigned n = node_nlayers (dir);
+  struct layer_obj *layers = calloc (n, sizeof *layers);
+  error_t err;
+
+  memset (ms, 0, sizeof *ms);
+  if (!layers)
+    return ENOMEM;
+  for (unsigned i = 0; i < n; i++)
+    layers[i] = *node_layer_dir (dir, i);
+  err = slot_probe (layers, n, node_upper (dir) != NULL, name, &ms->s);
+  free (layers);
+  if (err)
+    return err;
+  ms->dir = dir;
+  ms->name = name;
+  if (ms->s.visible != V_NEGATIVE)
+    ms->child = node_find_child (m, dir, name, ms->s.top_is_upper,
+				 &ms->s.st);
+  return 0;
+}
+
+static error_t
+count_entry (void *ctx, const struct layer_dirent *ent)
+{
+  (void) ctx, (void) ent;
+  return EEXIST;
+}
+
+/* For a visible directory: is its merged listing empty, and does its
+   upper directory hold nothing at all.  The listing is the one readdir
+   serves, so rmdir and ls agree.  */
+static error_t
+mslot_dir_facts (struct mslot *ms)
+{
+  struct dirsnap *snap;
+  struct layer_io io;
+  error_t err;
+
+  if (ms->s.visible != V_DIR)
+    return 0;
+  err = open_build_snapshot (ms->s.objs, ms->s.nobjs, &snap);
+  if (err)
+    return err;
+  ms->s.dir_empty = dirsnap_count (snap) == 0;
+  dirsnap_free (snap);
+
+  if (!ms->s.top_is_upper)
+    return 0;
+  err = layer_io_open (&ms->s.objs[0], O_READ, &io);
+  if (err)
+    return err;
+  err = layer_readdir (&io, count_entry, NULL);
+  layer_io_close (&io);
+  ms->s.upper_bare = err == 0;
+  return err == EEXIST ? 0 : err;
+}
+
+/* ---- the caller against the overlay's view ---- */
+
+static void
+stat_of (const struct ovl_stat *st, struct stat *out)
+{
+  memset (out, 0, sizeof *out);
+  out->st_mode = st->mode;
+  out->st_uid = st->uid;
+  out->st_gid = st->gid;
+  out->st_author = st->author;
+}
+
+/* May USER change the names in DIR, and remove or replace the object
+   VICTIM in it (NULL when the name is free)?  Also fills *AT for an
+   object USER creates in DIR.  No node lock held.  */
+static error_t
+dir_modify (struct iouser *user, struct node *dir,
+	    const struct ovl_stat *victim, mode_t mode, struct new_attrs *at)
+{
+  struct stat vst;
+  error_t err;
+
+  node_lock (dir);
+  if (dir->nn->detached)
+    err = ENOENT;
+  else
+    err = node_refresh_stat (dir);
+  if (!err)
+    err = fshelp_access (&dir->nn_stat, S_IEXEC, user);
+  if (!err)
+    {
+      if (victim)
+	stat_of (victim, &vst);
+      err = fshelp_checkdirmod (&dir->nn_stat, victim ? &vst : NULL, user);
+    }
+  if (!err && at)
+    {
+      /* A new object is the caller's.  Its group is the caller's too,
+	 unless the directory is setgid: then it is the directory's, and
+	 a new directory is setgid as well.  This is Linux's rule and
+	 libdiskfs's with --no-inherit-dir-group, which the Debian
+	 filesystems run with.  No setuid or setgid bit is given that the
+	 caller could not have set by chmod.  */
+      memset (at, 0, sizeof *at);
+      at->mode = mode & 07777;
+      if (user->uids->num)
+	at->uid = user->uids->ids[0];
+      else
+	{
+	  at->uid = dir->nn_stat.st_uid;
+	  at->mode &= ~S_ISUID;
+	}
+      if (dir->nn_stat.st_mode & S_ISGID)
+	{
+	  at->gid = dir->nn_stat.st_gid;
+	  if (S_ISDIR (mode))
+	    at->mode |= S_ISGID;
+	  else if (!idvec_contains (user->gids, at->gid))
+	    at->mode &= ~S_ISGID;
+	}
+      else if (user->gids->num)
+	at->gid = user->gids->ids[0];
+      else
+	{
+	  at->gid = dir->nn_stat.st_gid;
+	  at->mode &= ~S_ISGID;
+	}
+      at->author = at->uid;
+    }
+  node_unlock (dir);
+  return err;
+}
+
+static bool
+plan_has_guard (const struct plan *p)
+{
+  for (unsigned i = 0; i < p->nsteps; i++)
+    if (p->steps[i].op == ST_GUARD_SET)
+      return true;
+  return false;
+}
+
+static error_t
+mslot_path (struct mut *m, struct mslot *ms)
+{
+  ms->path = malloc (TXN_PATH_MAX);
+  if (!ms->path)
+    return ENOMEM;
+  return node_path (m, ms->dir, ms->path, TXN_PATH_MAX);
+}
+
+/* The visible object of MS was removed or replaced on disk.  Called
+   with the child and the directory locked.  */
+static void
+child_gone (struct mut *m, struct mslot *ms)
+{
+  /* An upper file with another name left stays what it is.  */
+  bool last_name = ms->s.visible == V_DIR || !ms->s.top_is_upper
+    || ms->s.st.nlink <= 1;
+
+  if (ms->s.top_is_upper && last_name)
+    node_origin_forget (ms->s.st.real_ino);
+  if (!ms->child)
+    return;
+  if (last_name)
+    node_detach (m, ms->child);
+  else
+    node_changed (ms->child);
+}
+
+/* ---- operations on one slot ---- */
+
+enum one_op { ONE_UNLINK, ONE_RMDIR, ONE_MKDIR, ONE_CREATE, ONE_LINK };
+
+/* Run one single-slot operation.  No node lock held on entry or return.
+   FILE is the object for ONE_LINK.  For ONE_CREATE, *MADE is the new
+   node, referenced.  */
+static error_t
+one_slot (enum one_op op, struct iouser *user, struct node *dir,
+	  const char *name, mode_t mode, struct node *file, bool replace,
+	  struct node **made)
+{
+  struct mut *m;
+  struct mslot ms;
+  struct txn_args args = { 0 };
+  struct new_attrs attrs;
+  struct plan plan;
+  bool committed = false, removes = op == ONE_UNLINK || op == ONE_RMDIR;
+  struct node *held[3];
+  error_t err;
+
+  err = copyup_writable ();
+  if (!err)
+    err = name_ok (name);
+  if (err)
+    return err;
+
+  m = mut_enter (NULL);
+  err = copyup_writable ();
+  if (!err)
+    err = mslot_open (m, dir, name, &ms);
+  if (err)
+    {
+      mut_exit (m, NULL);
+      return err;
+    }
+
+  if (op == ONE_RMDIR)
+    err = mslot_dir_facts (&ms);
+  if (!err)
+    switch (op)
+      {
+      case ONE_UNLINK:
+	err = plan_unlink (&ms.s, &plan);
+	break;
+      case ONE_RMDIR:
+	err = plan_rmdir (&ms.s, &plan);
+	break;
+      case ONE_MKDIR:
+	err = plan_mkdir (&ms.s, &plan);
+	break;
+      case ONE_CREATE:
+	err = plan_create (&ms.s, false, false, &plan);
+	break;
+      case ONE_LINK:
+	err = plan_create (&ms.s, true, replace, &plan);
+	break;
+      }
+  /* The name's own answer (ENOENT, EEXIST, ENOTEMPTY) comes before the
+     permission check only where Linux has it so: a name that is there
+     is reported to a caller who may search the directory.  */
+  if (!err || err == EEXIST || err == ENOTEMPTY || err == EISDIR
+      || err == ENOTDIR)
+    {
+      error_t perr = dir_modify (user, dir,
+				 ms.s.visible != V_NEGATIVE
+				 && (removes || replace) ? &ms.s.st : NULL,
+				 mode, &attrs);
+      if (perr && !(err == EEXIST && perr != ENOENT))
+	err = perr;
+    }
+  if (!err)
+    err = copyup_ensure_dir (m, dir);
+  if (!err && plan_has_guard (&plan))
+    err = mslot_path (m, &ms);
+  if (err)
+    goto out;
+
+  args.src_dir = node_upper (dir);
+  args.src_name = name;
+  args.src_path = ms.path;
+  args.attrs = &attrs;
+  held[0] = dir;
+  held[1] = ms.child;
+  held[2] = file;
+  mut_lock_nodes (m, held, 3);
+  if (op == ONE_LINK)
+    {
+      /* A file that lost its last name cannot get a new one; only a
+	 dir_mkfile node, which never had one, can.  */
+      if (file->nn->detached && !file->nn->fresh)
+	err = ENOENT;
+      args.src_obj = node_upper (file);
+    }
+  if (!err)
+    err = txn_run (m, &ovl_env, &plan, 0, plan.nsteps, &args, &committed);
+  if (committed)
+    {
+      if (ms.s.visible != V_NEGATIVE)
+	child_gone (m, &ms);
+      node_changed (dir);
+      if (op == ONE_LINK)
+	{
+	  if (file->nn->fresh)
+	    node_attach (m, file);
+	  else
+	    node_changed (file);
+	}
+    }
+  if (committed && op == ONE_CREATE)
+    {
+      /* The node is made and indexed before DIR is unlocked, so a
+	 lookup of the new name finds it and makes no second one.  The
+	 file is on disk whatever happens here; on a failure the
+	 caller's next lookup makes the node.  */
+      struct ovl_stat st;
+      error_t nerr = layer_stat (&args.tmp0.o, &st);
+      if (!nerr)
+	nerr = node_new_upper (&args.tmp0, &st, made);
+      if (!nerr)
+	node_attach (m, *made);
+      else if (!err)
+	err = nerr;
+    }
+  mut_unlock_nodes (m, held, 3);
+
+ out:
+  if (args.tmp0.o.handle)
+    layer_put (&args.tmp0.o);
+  mslot_close (&ms);
+  mut_exit (m, NULL);
+  return err;
+}
+
+/* libnetfs enters with DIR locked and wants it unlocked.  */
+error_t
+netfs_attempt_create_file (struct iouser *user, struct node *dir,
+			   const char *name, mode_t mode, struct node **np)
+{
+  struct node *made = NULL;
+  error_t err;
+
+  *np = NULL;
+  node_lock_adopt ();
+  node_unlock (dir);
+  err = one_slot (ONE_CREATE, user, dir, name, mode, NULL, false, &made);
+  if (err)
+    return err;
+  node_lock (made);
+  node_lock_disown ();
+  *np = made;
+  return 0;
+}
+
+/* libnetfs enters with DIR locked and wants it locked.  */
+static error_t
+locked_dir_op (enum one_op op, struct iouser *user, struct node *dir,
+	       const char *name, mode_t mode)
+{
+  error_t err;
+
+  node_lock_adopt ();
+  node_unlock (dir);
+  err = one_slot (op, user, dir, name, mode, NULL, false, NULL);
+  node_lock (dir);
+  node_lock_disown ();
+  return err;
+}
+
+error_t
+netfs_attempt_unlink (struct iouser *user, struct node *dir, const char *name)
+{
+  return locked_dir_op (ONE_UNLINK, user, dir, name, 0);
+}
+
+error_t
+netfs_attempt_rmdir (struct iouser *user, struct node *dir, const char *name)
+{
+  return locked_dir_op (ONE_RMDIR, user, dir, name, 0);
+}
+
+error_t
+netfs_attempt_mkdir (struct iouser *user, struct node *dir, const char *name,
+		     mode_t mode)
+{
+  return locked_dir_op (ONE_MKDIR, user, dir, name, mode);
+}
+
+/* libnetfs enters with nothing locked.  */
+error_t
+netfs_attempt_link (struct iouser *user, struct node *dir, struct node *file,
+		    const char *name, int excl)
+{
+  error_t err = copyup_writable ();
+
+  if (!err && node_is_dir (file))
+    err = EPERM;
+  if (err)
+    return err;
+
+  /* A hard link is made in upper, so the file goes there first, with
+     its data.  */
+  node_lock (file);
+  err = copyup_ensure (file, COPYUP_DATA);
+  node_unlock (file);
+  if (err)
+    return err;
+  return one_slot (ONE_LINK, user, dir, name, 0, file, !excl, NULL);
+}
+
+/* An unnamed file for symlink, mknod, mkfifo and bind, which set its
+   type and then link it.  It needs no name, so no mut_lock.  libnetfs
+   enters with DIR locked and wants it unlocked.  */
+error_t
+netfs_attempt_mkfile (struct iouser *user, struct node *dir, mode_t mode,
+		      struct node **np)
+{
+  struct upper_obj up = { { 0, 0 } };
+  struct new_attrs at;
+  struct node *made = NULL;
+  struct ovl_stat st;
+  error_t err;
+
+  *np = NULL;
+  node_lock_adopt ();
+  node_unlock (dir);
+  err = copyup_writable ();
+  if (!err)
+    err = dir_modify (user, dir, NULL, mode, &at);
+  if (!err)
+    err = layer_mkfile (&ovl_env.staging, 0, &up);
+  if (!err)
+    err = layer_chown (&up, at.uid, at.gid);
+  if (!err)
+    err = layer_chmod (&up, at.mode);
+  if (!err)
+    err = layer_chauthor (&up, at.author);
+  if (!err)
+    err = layer_stat (&up.o, &st);
+  if (!err)
+    err = node_new_upper (&up, &st, &made);
+  if (up.o.handle)
+    layer_put (&up.o);
+  if (err)
+    return err;
+  node_lock (made);
+  node_lock_disown ();
+  *np = made;
+  return 0;
+}
+
+/* ---- rename ---- */
+
+#define RENAME_RETRIES 8
+
+/* libnetfs enters with nothing locked.  */
+error_t
+netfs_attempt_rename (struct iouser *user, struct node *fromdir,
+		      const char *fromname, struct node *todir,
+		      const char *toname, int excl)
+{
+  struct node *src = NULL, *held[4];
+  struct mslot from, to;
+  struct txn_args args = { 0 };
+  struct plan plan;
+  struct mut *m;
+  bool committed = false;
+  error_t err;
+
+  err = copyup_writable ();
+  if (!err)
+    err = name_ok (fromname);
+  if (!err)
+    err = name_ok (toname);
+  if (err)
+    return err;
+
+  for (unsigned try = 0;; try++)
+    {
+      /* The source needs a node: a lower file is copied up before
+	 mut_lock is taken, and a directory must be checked against the
+	 target's ancestors.  The lookup also checks search permission.  */
+      pthread_mutex_lock (&fromdir->lock);
+      err = netfs_attempt_lookup (user, fromdir, fromname, &src);
+      if (err)
+	return err;
+      node_lock_adopt ();
+      if (!node_is_dir (src))
+	err = copyup_ensure (src, COPYUP_DATA);
+      node_unlock (src);
+      if (err)
+	{
+	  node_rele (src);
+	  return err;
+	}
+
+      m = mut_enter (NULL);
+      err = copyup_writable ();
+      if (!err)
+	err = mslot_open (m, fromdir, fromname, &from);
+      if (!err)
+	{
+	  err = mslot_open (m, todir, toname, &to);
+	  if (err)
+	    mslot_close (&from);
+	}
+      if (err)
+	{
+	  mut_exit (m, NULL);
+	  node_rele (src);
+	  return err;
+	}
+      /* Someone renamed or replaced the source between the lookup and
+	 mut_lock: look again.  */
+      if (from.child == src || from.s.visible == V_NEGATIVE
+	  || try == RENAME_RETRIES)
+	break;
+      mslot_close (&from);
+      mslot_close (&to);
+      mut_exit (m, NULL);
+      node_rele (src);
+    }
+
+  if (from.s.visible == V_NEGATIVE)
+    err = ENOENT;
+  else if (from.child != src)
+    err = ESTALE;
+  if (!err)
+    err = dir_modify (user, fromdir, &from.s.st, 0, NULL);
+  if (!err)
+    err = dir_modify (user, todir,
+		      to.s.visible != V_NEGATIVE ? &to.s.st : NULL, 0, NULL);
+  if (err)
+    goto out;
+
+  /* Onto itself, or onto another name of the same file: nothing to do,
+     and nothing is removed.  */
+  if (to.child == src)
+    {
+      if (excl)
+	err = EEXIST;
+      goto out;
+    }
+
+  if (node_is_dir (src))
+    {
+      if (node_is_within (m, todir, src))
+	err = EINVAL;
+      /* Moving a directory rewrites its "..".  */
+      else if (todir != fromdir)
+	{
+	  node_lock (src);
+	  err = fshelp_access (&src->nn_stat, S_IWRITE, user);
+	  node_unlock (src);
+	}
+    }
+  if (!err)
+    err = mslot_dir_facts (&to);
+  if (!err)
+    err = plan_rename (&from.s, &to.s, excl, &plan);
+  if (!err)
+    err = copyup_ensure_dir (m, fromdir);
+  if (!err)
+    err = copyup_ensure_dir (m, todir);
+  if (!err && plan_has_guard (&plan))
+    {
+      err = mslot_path (m, &from);
+      if (!err)
+	err = mslot_path (m, &to);
+    }
+  if (err)
+    goto out;
+
+  args.src_dir = node_upper (fromdir);
+  args.dst_dir = node_upper (todir);
+  args.src_name = fromname;
+  args.dst_name = toname;
+  args.src_path = from.path;
+  args.dst_path = to.path;
+  held[0] = src;
+  held[1] = to.child;
+  held[2] = fromdir;
+  held[3] = todir;
+  mut_lock_nodes (m, held, 4);
+  args.src_obj = node_upper (src);
+  if (!args.src_obj)
+    /* A lower directory was refused by the planner, and a file was
+       copied up above.  */
+    err = EIO;
+  else
+    err = txn_run (m, &ovl_env, &plan, 0, plan.nsteps, &args, &committed);
+  if (committed)
+    {
+      if (to.s.visible != V_NEGATIVE)
+	child_gone (m, &to);
+      if (node_is_dir (src))
+	{
+	  error_t rerr = node_reparent (m, src, todir, toname);
+	  if (rerr)
+	    /* The node would keep the old parent: take it out of the
+	       index so that the next lookup makes a true one.  */
+	    node_detach (m, src);
+	}
+      node_changed (src);
+      node_changed (fromdir);
+      node_changed (todir);
+    }
+  mut_unlock_nodes (m, held, 4);
+
+ out:
+  if (args.tmp0.o.handle)
+    layer_put (&args.tmp0.o);
+  mslot_close (&from);
+  mslot_close (&to);
+  mut_exit (m, NULL);
+  node_rele (src);
+  return err;
+}

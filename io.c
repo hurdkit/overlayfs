@@ -18,6 +18,7 @@
    along with this program; if not, write to the Free Software
    Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111, USA. */
 
+#include "copyup.h"
 #include "open.h"
 #include "fs_S.h"
 #include "ifsock_S.h"
@@ -25,10 +26,13 @@
 
 #include <fcntl.h>
 #include <hurd/fshelp.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 /* ---- reading ---- */
@@ -89,21 +93,69 @@ write_refused_by_type (struct node *np)
   return type == S_IFREG || type == S_IFDIR || type == S_IFLNK;
 }
 
+static bool
+is_root (struct iouser *user)
+{
+  return idvec_contains (user->uids, 0);
+}
+
+/* The open is where a file moves to upper: this is the only callback
+   that sees the client's O_WRITE and O_TRUNC.  A special file is not
+   copied; its data does not live in the filesystem.  */
 error_t
 netfs_check_open_permissions (struct iouser *user, struct node *np,
 			      int flags, int newnode)
 {
+  bool regular = np->nn->ifmt == S_IFREG;
+  bool writable = copyup_writable () == 0;
   error_t err = 0;
 
-  (void) newnode;
+  open_grant_truncate (NULL);
   if ((flags & O_WRITE) && write_refused_by_type (np))
-    return EROFS;
-  if (flags & O_READ)
-    err = fshelp_access (&np->nn_stat, S_IREAD, user);
-  if (!err && (flags & O_WRITE))
-    err = fshelp_access (&np->nn_stat, S_IWRITE, user);
-  if (!err && (flags & O_EXEC))
-    err = fshelp_access (&np->nn_stat, S_IEXEC, user);
+    {
+      if (!writable)
+	return EROFS;
+      if (!regular)
+	return np->nn->ifmt == S_IFDIR ? EISDIR : EINVAL;
+    }
+  /* A file the caller has just created is his to open in any mode,
+     whatever its permission bits say.  */
+  if (!newnode)
+    {
+      if (flags & O_READ)
+	err = fshelp_access (&np->nn_stat, S_IREAD, user);
+      if (!err && (flags & O_WRITE))
+	err = fshelp_access (&np->nn_stat, S_IWRITE, user);
+      if (!err && (flags & O_EXEC))
+	err = fshelp_access (&np->nn_stat, S_IEXEC, user);
+      /* Linux truncates on open (O_RDONLY | O_TRUNC) if the caller may
+	 write the file.  */
+      if (!err && (flags & O_TRUNC) && regular && writable)
+	err = fshelp_access (&np->nn_stat, S_IWRITE, user);
+    }
+  if (err || !regular || !writable || !(flags & (O_WRITE | O_TRUNC)))
+    return err;
+
+  node_lock_adopt ();
+  if (!node_upper (np))
+    /* The truncation is the copy: no data moves.  */
+    err = copyup_ensure (np, flags & O_TRUNC ? COPYUP_NO_DATA : COPYUP_DATA);
+  else if ((flags & O_TRUNC) && !newnode)
+    {
+      const struct layer_io *io;
+      err = node_io (np, O_WRITE, &io);
+      if (!err)
+	err = layer_set_size (io, 0);
+      node_changed (np);
+    }
+  /* glibc sends file_set_size (0) after the open, on a port that may
+     lack O_WRITE.  The open that libnetfs makes next on this thread is
+     allowed that one call.  */
+  if (!err && (flags & O_TRUNC))
+    open_grant_truncate (np);
+  if (!err)
+    err = node_refresh_stat (np);
+  node_lock_disown ();
   return err;
 }
 
@@ -113,7 +165,7 @@ netfs_report_access (struct iouser *cred, struct node *np, int *types)
   *types = 0;
   if (fshelp_access (&np->nn_stat, S_IREAD, cred) == 0)
     *types |= O_READ;
-  if (!write_refused_by_type (np)
+  if (!(write_refused_by_type (np) && copyup_writable ())
       && fshelp_access (&np->nn_stat, S_IWRITE, cred) == 0)
     *types |= O_WRITE;
   if (fshelp_access (&np->nn_stat, S_IEXEC, cred) == 0)
@@ -130,7 +182,7 @@ netfs_make_user (uid_t *uids, int nuids, uid_t *gids, int ngids)
 
 /* ---- filesystem-wide ---- */
 
-/* The numbers of the filesystem that would take writes: the upper, or
+/* The numbers of the filesystem that takes the writes: the upper, or
    the top lower of a read-only overlay.  */
 error_t
 netfs_attempt_statfs (struct iouser *cred, struct node *np,
@@ -143,32 +195,39 @@ netfs_attempt_statfs (struct iouser *cred, struct node *np,
   st->f_type = FSTYPE_MISC;
   st->f_fsid = getpid ();
   st->f_namelen = OVL_NAME_MAX;
-  if (!ovl_config.writable)
+  if (copyup_writable ())
     st->f_flag |= ST_RDONLY;
   return 0;
 }
 
-/* Stage 1 writes nothing, so there is nothing to sync, and a goaway
-   can never be refused by a failing sync.  */
+/* A file still in a lower layer has nothing to sync.  */
 error_t
 netfs_attempt_sync (struct iouser *cred, struct node *np, int wait)
 {
-  (void) cred, (void) np, (void) wait;
-  return 0;
+  struct upper_obj *up = node_upper (np);
+  (void) cred;
+  return up && ovl_config.writable ? layer_sync (&up->o, wait) : 0;
 }
 
 error_t
 netfs_attempt_syncfs (struct iouser *cred, int wait)
 {
-  (void) cred, (void) wait;
-  return 0;
+  error_t err = 0;
+
+  if (ovl_config.writable)
+    err = layer_syncfs (&ovl_env.upper_root.o, wait);
+  /* libnetfs's shutdown passes no user and, if the sync fails, leaves
+     every RPC inhibited for good.  The goaway must go on.  */
+  return cred ? err : 0;
 }
 
 /* ---- server routines libnetfs gets wrong for a proxy ---- */
 
 /* libnetfs has no io_map.  Without one ld.so cannot load a library
    from the overlay.  The layer's own memory object goes to the client,
-   through a port opened with exactly the modes of the client's open.  */
+   through a port opened with exactly the modes of the client's open, so
+   the layer hands out no more than the client may have.  A mapping made
+   before a copy-up stays on the lower file, as on Linux.  */
 kern_return_t
 netfs_S_io_map (struct protid *user, mach_port_t *rdobj,
 		mach_msg_type_name_t *rdobjtype, mach_port_t *wrobj,
@@ -197,7 +256,9 @@ netfs_S_io_map (struct protid *user, mach_port_t *rdobj,
   if (np->nn->ifmt != S_IFREG)
     err = EOPNOTSUPP;
   else if (modes & O_WRITE)
-    err = EROFS;
+    /* The open copied the file up; this is for an open that began on a
+       read-only overlay or was handed over by another path.  */
+    err = copyup_ensure (np, COPYUP_DATA);
   if (!err && (!st->map_valid || st->map_gen != np->nn->gen))
     {
       layer_io_close (&st->map_io);
@@ -218,17 +279,67 @@ netfs_S_io_map (struct protid *user, mach_port_t *rdobj,
 
   /* Whatever the layer answered, an open without write access gets no
      write object.  */
-  if (MACH_PORT_VALID (wr))
-    mach_port_deallocate (mach_task_self (), wr);
-  if (MACH_PORT_VALID (rd))
-    *rdobj = rd;
+  if (MACH_PORT_VALID (wr) && !(modes & O_WRITE))
+    {
+      mach_port_deallocate (mach_task_self (), wr);
+      wr = MACH_PORT_NULL;
+    }
+  if (MACH_PORT_VALID (rd) && !(modes & O_READ))
+    {
+      mach_port_deallocate (mach_task_self (), rd);
+      rd = MACH_PORT_NULL;
+    }
+  *rdobj = rd;
+  *wrobj = wr;
   return 0;
+}
+
+static void
+drop_setid_after_change (struct iouser *cred, struct node *np,
+			 struct upper_obj *up, bool even_root)
+{
+  mode_t mode = np->nn_stat.st_mode, kill = S_ISUID;
+
+  /* The setgid bit without group execute marks mandatory locking, not
+     a privilege.  */
+  if (mode & S_IXGRP)
+    kill |= S_ISGID;
+  if (S_ISDIR (mode) || !(mode & kill) || (!even_root && is_root (cred)))
+    return;
+  if (layer_chmod (up, (mode & ~kill) & 07777) == 0)
+    np->nn_stat.st_mode = mode & ~kill;
+}
+
+/* NP locked by the overlay's own count.  */
+static error_t
+set_size (struct iouser *cred, struct node *np, loff_t size)
+{
+  const struct layer_io *io;
+  error_t err = copyup_writable ();
+
+  if (!err && np->nn->ifmt != S_IFREG)
+    err = np->nn->ifmt == S_IFDIR ? EISDIR : EINVAL;
+  if (!err)
+    err = copyup_ensure (np, size == 0 ? COPYUP_NO_DATA : COPYUP_DATA);
+  if (!err)
+    err = node_io (np, O_WRITE, &io);
+  if (!err)
+    {
+      node_changed (np);
+      err = layer_set_size (io, size);
+    }
+  if (!err)
+    drop_setid_after_change (cred, np, node_upper (np), false);
+  return err;
 }
 
 /* libnetfs checks nothing here; libdiskfs requires O_WRITE.  */
 kern_return_t
 netfs_S_file_set_size (struct protid *user, off_t size)
 {
+  struct node *np;
+  error_t err;
+
   if (!user)
     return EOPNOTSUPP;
   if (size < 0)
@@ -236,7 +347,27 @@ netfs_S_file_set_size (struct protid *user, off_t size)
   /* open (O_RDONLY | O_TRUNC) arrives here on a port without O_WRITE.
      Linux answers EROFS for it on a read-only overlay, so the read-only
      answer comes before the open-mode check.  */
-  return EROFS;
+  if (copyup_writable ())
+    return EROFS;
+  if (!(user->po->openstat & O_WRITE)
+      && !(size == 0 && open_take_truncate (user->po)))
+    return EINVAL;
+
+  np = user->po->np;
+  node_lock (np);
+  err = set_size (user->user, np, size);
+  node_unlock (np);
+  return err;
+}
+
+error_t
+netfs_attempt_set_size (struct iouser *cred, struct node *np, loff_t size)
+{
+  error_t err;
+  node_lock_adopt ();
+  err = set_size (cred, np, size);
+  node_lock_disown ();
+  return err;
 }
 
 /* connect () looks a socket up by path and asks for its address.  The
@@ -272,142 +403,277 @@ netfs_S_ifsock_getsockaddr (struct protid *user, mach_port_t *address)
   return err;
 }
 
-/* ---- stage 1 is read-only ---- */
+/* ---- changing one object ----
+
+   libnetfs enters each of these with NP locked and checks nothing about
+   the caller.  Each copies the object up first; copyup_ensure unlocks
+   NP on the way, so the lock count is adopted.  */
+
+/* Check ownership against a fresh stat, then make sure NP is in upper.
+   *UP is its upper object.  */
+static error_t
+own_and_copy_up (struct iouser *cred, struct node *np, struct upper_obj **up)
+{
+  error_t err = copyup_writable ();
+
+  if (!err)
+    err = node_refresh_stat (np);
+  if (!err)
+    err = fshelp_isowner (&np->nn_stat, cred);
+  if (!err)
+    err = copyup_ensure (np, COPYUP_DATA);
+  if (!err)
+    *up = node_upper (np);
+  return err;
+}
 
 error_t
 netfs_attempt_write (struct iouser *cred, struct node *np, loff_t offset,
 		     size_t *len, const void *data)
 {
-  (void) cred, (void) np, (void) offset, (void) len, (void) data;
-  return EROFS;
-}
+  const struct layer_io *io;
+  error_t err;
 
-error_t
-netfs_attempt_set_size (struct iouser *cred, struct node *np, loff_t size)
-{
-  (void) cred, (void) np, (void) size;
-  return EROFS;
+  node_lock_adopt ();
+  err = copyup_writable ();
+  if (!err && np->nn->ifmt != S_IFREG)
+    err = np->nn->ifmt == S_IFDIR ? EISDIR : EINVAL;
+  if (!err)
+    err = copyup_ensure (np, COPYUP_DATA);
+  if (!err)
+    err = node_io (np, O_WRITE, &io);
+  if (!err)
+    {
+      node_changed (np);
+      err = layer_write (io, offset, len, data);
+    }
+  if (!err)
+    drop_setid_after_change (cred, np, node_upper (np), false);
+  node_lock_disown ();
+  return err;
 }
 
 error_t
 netfs_attempt_chown (struct iouser *cred, struct node *np, uid_t uid,
 		     uid_t gid)
 {
-  (void) cred, (void) np, (void) uid, (void) gid;
-  return EROFS;
+  struct upper_obj *up;
+  error_t err;
+
+  node_lock_adopt ();
+  err = own_and_copy_up (cred, np, &up);
+  if (!err)
+    {
+      if (uid == (uid_t) -1)
+	uid = np->nn_stat.st_uid;
+      if (gid == (uid_t) -1)
+	gid = np->nn_stat.st_gid;
+      /* Only root gives a file away or into a group he is not in.  */
+      if (!is_root (cred)
+	  && ((uid != np->nn_stat.st_uid && !idvec_contains (cred->uids, uid))
+	      || (gid != np->nn_stat.st_gid
+		  && !idvec_contains (cred->gids, gid))))
+	err = EPERM;
+    }
+  if (!err)
+    {
+      node_changed (np);
+      err = layer_chown (up, uid, gid);
+    }
+  /* Linux drops the bits on every chown of a non-directory, root's
+     too.  */
+  if (!err)
+    drop_setid_after_change (cred, np, up, true);
+  if (!err)
+    err = node_refresh_stat (np);
+  node_lock_disown ();
+  return err;
 }
 
 error_t
 netfs_attempt_chauthor (struct iouser *cred, struct node *np, uid_t author)
 {
-  (void) cred, (void) np, (void) author;
-  return EROFS;
+  struct upper_obj *up;
+  error_t err;
+
+  node_lock_adopt ();
+  err = own_and_copy_up (cred, np, &up);
+  if (!err)
+    {
+      node_changed (np);
+      err = layer_chauthor (up, author);
+    }
+  node_lock_disown ();
+  return err;
+}
+
+/* Turn the plain file behind locked NP into what RECORD says and take
+   the new type into the node.  */
+static error_t
+set_record (struct node *np, struct upper_obj *up, const char *argz,
+	    size_t len)
+{
+  struct ovl_stat st;
+  error_t err;
+
+  node_changed (np);
+  err = layer_set_translator (up, argz, len);
+  if (!err)
+    err = layer_stat (&up->o, &st);
+  if (!err)
+    node_retype (np, &st);
+  return err;
 }
 
 error_t
 netfs_attempt_chmod (struct iouser *cred, struct node *np, mode_t mode)
 {
-  (void) cred, (void) np, (void) mode;
-  return EROFS;
+  mode_t type = mode & S_IFMT;
+  const char *record = NULL;
+  struct upper_obj *up;
+  error_t err = 0;
+
+  /* file_set_translator asks for a fifo or a socket as a chmod that
+     changes the type.  */
+  if (type != 0 && type != np->nn->ifmt)
+    {
+      if (type == S_IFIFO)
+	record = OVL_REC_FIFO;
+      else if (type == S_IFSOCK)
+	record = OVL_REC_IFSOCK;
+      else
+	return EOPNOTSUPP;
+    }
+  mode &= 07777;
+
+  node_lock_adopt ();
+  err = own_and_copy_up (cred, np, &up);
+  if (!err && !is_root (cred))
+    {
+      /* As libdiskfs: only the owner's own identities carry the
+	 privileged bits.  */
+      if (!S_ISDIR (np->nn_stat.st_mode))
+	mode &= ~S_ISVTX;
+      if (!idvec_contains (cred->gids, np->nn_stat.st_gid))
+	mode &= ~S_ISGID;
+      if (!idvec_contains (cred->uids, np->nn_stat.st_uid))
+	mode &= ~S_ISUID;
+    }
+  if (!err && record)
+    err = set_record (np, up, record, strlen (record) + 1);
+  if (!err)
+    {
+      node_changed (np);
+      err = layer_chmod (up, mode);
+    }
+  if (!err)
+    err = node_refresh_stat (np);
+  node_lock_disown ();
+  return err;
 }
 
 error_t
 netfs_attempt_chflags (struct iouser *cred, struct node *np, int flags)
 {
-  (void) cred, (void) np, (void) flags;
-  return EROFS;
+  struct upper_obj *up;
+  error_t err;
+
+  /* The high 16 bits are never sent to a layer: libdiskfs keeps the
+     node locked for good when it refuses them.  */
+  if (flags & ~0xffff)
+    return is_root (cred) ? EOPNOTSUPP : EPERM;
+  node_lock_adopt ();
+  err = own_and_copy_up (cred, np, &up);
+  if (!err)
+    {
+      node_changed (np);
+      err = layer_chflags (up, flags);
+    }
+  node_lock_disown ();
+  return err;
 }
 
 error_t
 netfs_attempt_utimes (struct iouser *cred, struct node *np,
 		      struct timespec *atime, struct timespec *mtime)
 {
-  (void) cred, (void) np, (void) atime, (void) mtime;
-  return EROFS;
+  struct upper_obj *up;
+  error_t err;
+
+  node_lock_adopt ();
+  err = own_and_copy_up (cred, np, &up);
+  if (!err)
+    {
+      node_changed (np);
+      err = layer_utimens (up, atime, mtime);
+    }
+  node_lock_disown ();
+  return err;
 }
 
 error_t
 netfs_attempt_mksymlink (struct iouser *cred, struct node *np,
 			 const char *name)
 {
-  (void) cred, (void) np, (void) name;
-  return EROFS;
+  size_t head = sizeof OVL_REC_SYMLINK, len = strlen (name);
+  struct upper_obj *up;
+  char *record;
+  error_t err;
+
+  if (len == 0)
+    return ENOENT;
+  if (len > OVL_SYMLINK_MAX)
+    return ENAMETOOLONG;
+  if (!(record = malloc (head + len + 1)))
+    return ENOMEM;
+  memcpy (record, OVL_REC_SYMLINK, head);
+  memcpy (record + head, name, len + 1);
+
+  node_lock_adopt ();
+  err = own_and_copy_up (cred, np, &up);
+  if (!err)
+    err = set_record (np, up, record, head + len + 1);
+  node_lock_disown ();
+  free (record);
+  return err;
 }
 
 error_t
 netfs_attempt_mkdev (struct iouser *cred, struct node *np, mode_t type,
 		     dev_t indexes)
 {
-  (void) cred, (void) np, (void) type, (void) indexes;
-  return EROFS;
+  struct upper_obj *up;
+  char record[64];
+  error_t err;
+  int len;
+
+  /* That device number is a whiteout.  Linux refuses it too.  */
+  if (type == S_IFCHR && indexes == 0)
+    return EPERM;
+  len = snprintf (record, sizeof record, "%s%c%u%c%u",
+		  type == S_IFCHR ? OVL_REC_CHRDEV : OVL_REC_BLKDEV, 0,
+		  major (indexes), 0, minor (indexes)) + 1;
+
+  node_lock_adopt ();
+  err = own_and_copy_up (cred, np, &up);
+  if (!err)
+    err = set_record (np, up, record, len);
+  node_lock_disown ();
+  return err;
 }
 
+/* A passive translator record that is not one of the node types.  */
 error_t
 netfs_set_translator (struct iouser *cred, struct node *np,
 		      const char *argz, mach_msg_type_number_t argzlen)
 {
-  (void) cred, (void) np, (void) argz, (void) argzlen;
-  return EROFS;
-}
+  struct upper_obj *up;
+  error_t err;
 
-/* The callbacks below are entered with DIR locked and must unlock it.  */
-
-error_t
-netfs_attempt_create_file (struct iouser *user, struct node *dir,
-			   const char *name, mode_t mode, struct node **np)
-{
-  (void) user, (void) name, (void) mode;
-  *np = NULL;
-  pthread_mutex_unlock (&dir->lock);
-  return EROFS;
-}
-
-error_t
-netfs_attempt_mkfile (struct iouser *user, struct node *dir, mode_t mode,
-		      struct node **np)
-{
-  (void) user, (void) mode;
-  *np = NULL;
-  pthread_mutex_unlock (&dir->lock);
-  return EROFS;
-}
-
-error_t
-netfs_attempt_unlink (struct iouser *user, struct node *dir, const char *name)
-{
-  (void) user, (void) dir, (void) name;
-  return EROFS;
-}
-
-error_t
-netfs_attempt_rmdir (struct iouser *user, struct node *dir, const char *name)
-{
-  (void) user, (void) dir, (void) name;
-  return EROFS;
-}
-
-error_t
-netfs_attempt_mkdir (struct iouser *user, struct node *dir, const char *name,
-		     mode_t mode)
-{
-  (void) user, (void) dir, (void) name, (void) mode;
-  return EROFS;
-}
-
-error_t
-netfs_attempt_rename (struct iouser *user, struct node *fromdir,
-		      const char *fromname, struct node *todir,
-		      const char *toname, int excl)
-{
-  (void) user, (void) fromdir, (void) fromname, (void) todir, (void) toname;
-  (void) excl;
-  return EROFS;
-}
-
-error_t
-netfs_attempt_link (struct iouser *user, struct node *dir, struct node *file,
-		    const char *name, int excl)
-{
-  (void) user, (void) dir, (void) file, (void) name, (void) excl;
-  return EROFS;
+  node_lock_adopt ();
+  err = own_and_copy_up (cred, np, &up);
+  if (!err)
+    err = set_record (np, up, argz, argzlen);
+  node_lock_disown ();
+  return err;
 }

@@ -57,6 +57,10 @@ struct ovl_open
   uint32_t map_gen;
   bool map_valid;
 
+  /* The open was made with O_TRUNC: it may send one file_set_size (0)
+     although it has no O_WRITE.  */
+  bool truncate_granted;
+
   /* Readdir snapshot.  Built on the first request, and rebuilt on
      every later request for entry 0 (a rewind), as Linux builds its
      list at open and on rewind.  Entry numbers are indices into it, so
@@ -82,7 +86,14 @@ error_t open_get_layers (struct node *np, struct layer_obj **layers,
 			 unsigned *n);
 void open_put_layers (struct layer_obj *layers, unsigned n);
 
-/* Install netfs_peropen_destroy_hook.  */
+/* netfs_check_open_permissions saw O_TRUNC on NP and allowed it.  The
+   open libnetfs makes next on this thread, if it is of NP, gets the
+   grant.  */
+void open_grant_truncate (struct node *np);
+/* Use up the grant of PO.  False if it has none.  */
+bool open_take_truncate (struct peropen *po);
+
+/* Install the peropen hooks.  */
 void open_init (void);
 
 #endif /* OVL_OPEN_H */

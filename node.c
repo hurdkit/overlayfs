@@ -23,6 +23,7 @@
 
 #include <assert-backtrace.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,6 +40,7 @@ static size_t nbuckets;         /* 0 or a power of two */
 static size_t nhashed;
 
 static struct ino_intern intern;
+static struct ino_origin origins;
 
 static struct node *ring[NODE_RETAIN];
 static unsigned ring_next;
@@ -126,17 +128,55 @@ node_layer_dir (struct node *dir, unsigned i)
 
 /* ---- inode numbers ---- */
 
+/* Caller holds cache_lock.  */
+static error_t
+ino_of_locked (uint8_t layer, uint64_t real_ino, ovl_ino_t *ino)
+{
+  uint32_t gen;
+
+  if (layer == OVL_UPPER && ino_origin_get (&origins, real_ino, ino, &gen))
+    return 0;
+  if (ino_pack (ovl_config.ino_shift, layer, real_ino, ino))
+    return 0;
+  return ino_intern_get (&intern, ovl_config.ino_shift, layer, real_ino, ino);
+}
+
 error_t
 ino_of (uint8_t layer, uint64_t real_ino, ovl_ino_t *ino)
 {
   error_t err;
 
-  if (ino_pack (ovl_config.ino_shift, layer, real_ino, ino))
+  /* Only a writable overlay has origins, and only numbers too big to
+     pack are interned, so the common case takes no lock.  */
+  if (!(layer == OVL_UPPER && ovl_config.writable)
+      && ino_pack (ovl_config.ino_shift, layer, real_ino, ino))
     return 0;
   pthread_mutex_lock (&cache_lock);
-  err = ino_intern_get (&intern, ovl_config.ino_shift, layer, real_ino, ino);
+  err = ino_of_locked (layer, real_ino, ino);
   pthread_mutex_unlock (&cache_lock);
   return err;
+}
+
+void
+node_origin_forget (uint64_t real_ino)
+{
+  pthread_mutex_lock (&cache_lock);
+  ino_origin_del (&origins, real_ino);
+  pthread_mutex_unlock (&cache_lock);
+}
+
+void
+node_origin_check (uint64_t real_ino, uint32_t gen)
+{
+  ovl_ino_t ino;
+  uint32_t have;
+
+  if (!ovl_config.writable)
+    return;
+  pthread_mutex_lock (&cache_lock);
+  if (ino_origin_get (&origins, real_ino, &ino, &have) && have != gen)
+    ino_origin_del (&origins, real_ino);
+  pthread_mutex_unlock (&cache_lock);
 }
 
 /* ---- stat ---- */
@@ -175,6 +215,24 @@ node_set_stat (struct node *np, const struct ovl_stat *st)
      and devices the way libdiskfs does.  A socket stays a plain node.  */
   mode_t type = st->mode & S_IFMT;
   np->nn_translated = st->passive_trans ? S_IPTRANS : 0;
+  /* A socket whose record is /hurd/ifsock gets no translator of the
+     overlay's own: that one would hand out an address nobody is bound
+     to.  The address is the layer's (netfs_S_ifsock_getsockaddr).  */
+  if (type == S_IFSOCK && st->passive_trans)
+    {
+      if (np->nn->ifsock_record == 0)
+	{
+	  char *argz = NULL;
+	  size_t len = 0;
+	  bool plain = layer_get_translator (node_real (np), &argz, &len) == 0
+	    && len == sizeof OVL_REC_IFSOCK
+	    && memcmp (argz, OVL_REC_IFSOCK, len) == 0;
+	  free (argz);
+	  np->nn->ifsock_record = plain ? 1 : 2;
+	}
+      if (np->nn->ifsock_record == 1)
+	np->nn_translated = 0;
+    }
   if (type == S_IFLNK || type == S_IFIFO || type == S_IFCHR
       || type == S_IFBLK)
     np->nn_translated |= type;
@@ -242,7 +300,19 @@ node_io (struct node *np, int modes, const struct layer_io **io)
   struct netnode *nn = np->nn;
 
   if (modes & O_WRITE)
-    return EROFS;
+    {
+      struct upper_obj *up = node_upper (np);
+      if (!up)
+	return ovl_config.writable ? EBADF : EROFS;
+      if (nn->io_rw.handle == 0)
+	{
+	  error_t err = layer_io_open (&up->o, O_READ | O_WRITE, &nn->io_rw);
+	  if (err)
+	    return err;
+	}
+      *io = &nn->io_rw;
+      return 0;
+    }
   if (nn->io_rd.handle == 0)
     {
       error_t err = layer_io_open (node_real (np), O_READ, &nn->io_rd);
@@ -409,6 +479,8 @@ node_get (struct node *dir, const char *name, struct merge *m,
   error_t err;
 
   *stale = NULL;
+  if (upper)
+    node_origin_check (st->real_ino, st->gen);
   err = ino_of (top_layer, st->real_ino, &ino);
   if (!err && has_parent && !(name_copy = strdup (name)))
     err = ENOMEM;
@@ -585,4 +657,365 @@ netfs_node_norefs (struct node *np)
       parent = drop_next;
     }
   dropping_chain = false;
+}
+
+/* ---- the mutation lock ---- */
+
+#define MUT_DEFER 8
+
+struct mut
+{
+  struct node *rele[MUT_DEFER];
+  char *names[MUT_DEFER];
+  unsigned nrele, nnames;
+};
+
+static pthread_mutex_t mut_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct mut the_mut;
+
+struct mut *
+mut_enter (struct node *held)
+{
+  if (held)
+    node_unlock (held);
+  assert_backtrace (node_locks_held == 0);
+  pthread_mutex_lock (&mut_lock);
+  return &the_mut;
+}
+
+void
+mut_exit (struct mut *m, struct node *relock)
+{
+  struct mut put = *m;
+
+  assert_backtrace (node_locks_held == 0);
+  m->nrele = m->nnames = 0;
+  pthread_mutex_unlock (&mut_lock);
+
+  for (unsigned i = 0; i < put.nrele; i++)
+    node_rele (put.rele[i]);
+  for (unsigned i = 0; i < put.nnames; i++)
+    free (put.names[i]);
+  if (relock)
+    node_lock (relock);
+}
+
+static void
+mut_defer_rele (struct mut *m, struct node *np)
+{
+  assert_backtrace (m->nrele < MUT_DEFER);
+  m->rele[m->nrele++] = np;
+}
+
+static void
+mut_defer_free (struct mut *m, char *name)
+{
+  assert_backtrace (m->nnames < MUT_DEFER);
+  m->names[m->nnames++] = name;
+}
+
+/* A file is nobody's ancestor.  */
+static unsigned
+lock_rank (struct node *np)
+{
+  unsigned depth = 0;
+  if (!node_is_dir (np))
+    return UINT_MAX;
+  for (struct node *p = np->nn->parent; p; p = p->nn->parent)
+    depth++;
+  return depth;
+}
+
+static unsigned
+mut_order (struct node *nodes[], unsigned n, struct node *order[4])
+{
+  unsigned rank[4], count = 0;
+
+  assert_backtrace (n <= 4);
+  for (unsigned i = 0; i < n; i++)
+    {
+      struct node *np = nodes[i];
+      unsigned r, at;
+      if (!np)
+	continue;
+      for (at = 0; at < count && order[at] != np; at++)
+	;
+      if (at < count)
+	continue;
+      r = lock_rank (np);
+      for (at = count; at > 0 && (rank[at - 1] < r
+				  || (rank[at - 1] == r
+				      && order[at - 1] > np)); at--)
+	{
+	  order[at] = order[at - 1];
+	  rank[at] = rank[at - 1];
+	}
+      order[at] = np;
+      rank[at] = r;
+      count++;
+    }
+  return count;
+}
+
+void
+mut_lock_nodes (struct mut *m, struct node *nodes[], unsigned n)
+{
+  struct node *order[4];
+  unsigned count = mut_order (nodes, n, order);
+  unsigned wait_for = 0;
+
+  (void) m;
+  assert_backtrace (node_locks_held == 0);
+  for (;;)
+    {
+      unsigned i;
+      /* Wait only with nothing held.  */
+      pthread_mutex_lock (&order[wait_for]->lock);
+      for (i = 0; i < count; i++)
+	if (i != wait_for && pthread_mutex_trylock (&order[i]->lock) != 0)
+	  break;
+      if (i == count)
+	break;
+      for (unsigned k = 0; k < i; k++)
+	if (k != wait_for)
+	  pthread_mutex_unlock (&order[k]->lock);
+      pthread_mutex_unlock (&order[wait_for]->lock);
+      wait_for = i;
+    }
+  node_locks_held = count;
+}
+
+void
+mut_unlock_nodes (struct mut *m, struct node *nodes[], unsigned n)
+{
+  struct node *order[4];
+  unsigned count = mut_order (nodes, n, order);
+
+  (void) m;
+  assert_backtrace (node_locks_held == count);
+  for (unsigned i = 0; i < count; i++)
+    pthread_mutex_unlock (&order[i]->lock);
+  node_locks_held = 0;
+}
+
+/* ---- finding nodes without asking the layers ---- */
+
+struct node *
+node_find_child (struct mut *m, struct node *dir, const char *name,
+		 bool in_upper, const struct ovl_stat *st)
+{
+  struct node *np;
+
+  (void) m;
+  pthread_mutex_lock (&cache_lock);
+  if (in_upper)
+    {
+      np = find_upper (hash_upper (st->real_ino), st->real_ino);
+      if (np && (np->nn->upper_gen != st->gen
+		 || np->nn->ifmt != (st->mode & S_IFMT)))
+	np = NULL;
+    }
+  else
+    np = find_lower (hash_lower (dir, name), dir, name);
+  if (np)
+    netfs_nref (np);
+  pthread_mutex_unlock (&cache_lock);
+  return np;
+}
+
+error_t
+node_path (struct mut *m, struct node *dir, char *buf, size_t size)
+{
+  size_t at = size;
+
+  (void) m;
+  if (size == 0)
+    return ENAMETOOLONG;
+  buf[--at] = '\0';
+  for (struct node *np = dir; np->nn->parent; np = np->nn->parent)
+    {
+      size_t len = strlen (np->nn->name);
+      bool last = buf[at] == '\0';
+      if (at < len + !last)
+	return ENAMETOOLONG;
+      if (!last)
+	buf[--at] = '/';
+      at -= len;
+      memcpy (buf + at, np->nn->name, len);
+    }
+  memmove (buf, buf + at, size - at);
+  return 0;
+}
+
+bool
+node_is_within (struct mut *m, struct node *dir, struct node *ancestor)
+{
+  (void) m;
+  for (struct node *np = dir; np; np = np->nn->parent)
+    if (np == ancestor)
+      return true;
+  return false;
+}
+
+/* ---- transitions ---- */
+
+void
+node_adopt_upper (struct mut *m, struct node *np, struct upper_obj *up,
+		  const struct ovl_stat *st, bool keep_ino)
+{
+  struct netnode *nn = np->nn;
+  bool dir = node_is_dir (np);
+  struct node *old_parent = NULL;
+  char *old_name = NULL;
+  bool was_indexed = nn->key != KEY_NONE, now_indexed;
+  ovl_ino_t ino;
+
+  assert_backtrace (nn->state == F_LOWER || nn->state == D_LOWER);
+
+  pthread_mutex_lock (&cache_lock);
+  if (was_indexed)
+    index_remove (np);
+  /* Without an origin the node takes the number of its upper object,
+     as a later lookup would compute it.  */
+  if (!keep_ino || ino_origin_put (&origins, st->real_ino, st->gen, nn->ino))
+    {
+      ino_origin_del (&origins, st->real_ino);
+      if (!ino_of_locked (OVL_UPPER, st->real_ino, &ino))
+	nn->ino = ino;
+    }
+  nn->upper_ino = st->real_ino;
+  nn->upper_gen = st->gen;
+  if (!dir)
+    {
+      /* An upper file may have several names and needs no parent.  */
+      old_parent = nn->parent;
+      old_name = nn->name;
+      nn->parent = NULL;
+      nn->name = NULL;
+    }
+  now_indexed = !nn->detached
+    && index_insert (np, KEY_UPPER, hash_upper (st->real_ino));
+  pthread_mutex_unlock (&cache_lock);
+  /* The index's light reference follows the node from one key to the
+     other.  The caller holds a hard one, so neither call is the last.  */
+  if (now_indexed && !was_indexed)
+    netfs_nref_light (np);
+  else if (was_indexed && !now_indexed)
+    netfs_nrele_light (np);
+
+  nn->upper = *up;
+  up->o.handle = 0;
+  nn->state = dir ? D_MERGED : F_UPPER;
+  nn->gen++;
+  layer_io_close (&nn->io_rd);
+  layer_io_close (&nn->io_rw);
+  nn->ifsock_record = 0;
+  node_changed (np);
+  node_set_stat (np, st);
+
+  if (old_parent)
+    mut_defer_rele (m, old_parent);
+  if (old_name)
+    mut_defer_free (m, old_name);
+}
+
+void
+node_detach (struct mut *m, struct node *np)
+{
+  bool unindexed = false;
+
+  (void) m;
+  pthread_mutex_lock (&cache_lock);
+  if (np->nn->key != KEY_NONE)
+    {
+      index_remove (np);
+      unindexed = true;
+    }
+  pthread_mutex_unlock (&cache_lock);
+  node_set_detached (np);
+  node_changed (np);
+  /* The caller holds a reference, so this is not the last one.  */
+  if (unindexed)
+    netfs_nrele_light (np);
+}
+
+void
+node_attach (struct mut *m, struct node *np)
+{
+  struct netnode *nn = np->nn;
+
+  (void) m;
+  assert_backtrace (nn->state == F_UPPER && nn->detached && nn->fresh);
+  pthread_mutex_lock (&cache_lock);
+  if (index_insert (np, KEY_UPPER, hash_upper (nn->upper_ino)))
+    netfs_nref_light (np);
+  pthread_mutex_unlock (&cache_lock);
+  nn->detached = false;
+  nn->fresh = false;
+  node_changed (np);
+}
+
+error_t
+node_reparent (struct mut *m, struct node *np, struct node *newparent,
+	       const char *newname)
+{
+  struct netnode *nn = np->nn;
+  char *name = strdup (newname);
+
+  if (!name)
+    return ENOMEM;
+  netfs_nref (newparent);
+  pthread_mutex_lock (&cache_lock);
+  mut_defer_rele (m, nn->parent);
+  mut_defer_free (m, nn->name);
+  nn->parent = newparent;
+  nn->name = name;
+  pthread_mutex_unlock (&cache_lock);
+  node_changed (np);
+  return 0;
+}
+
+error_t
+node_new_upper (struct upper_obj *up, const struct ovl_stat *st,
+		struct node **out)
+{
+  struct node *np = node_alloc (0);
+  ovl_ino_t ino;
+  error_t err;
+
+  if (!np)
+    return ENOMEM;
+  /* A number that an origin still claims belonged to an object that
+     was removed behind the overlay's back.  */
+  node_origin_check (st->real_ino, st->gen);
+  err = ino_of (OVL_UPPER, st->real_ino, &ino);
+  if (err)
+    {
+      free (np->nn);
+      free (np);
+      return err;
+    }
+  np->nn->state = F_UPPER;
+  np->nn->upper = *up;
+  up->o.handle = 0;
+  np->nn->upper_ino = st->real_ino;
+  np->nn->upper_gen = st->gen;
+  np->nn->ifmt = st->mode & S_IFMT;
+  np->nn->ino = ino;
+  np->nn->detached = true;
+  np->nn->fresh = true;
+  node_set_stat (np, st);
+  *out = np;
+  return 0;
+}
+
+void
+node_retype (struct node *np, const struct ovl_stat *st)
+{
+  np->nn->ifmt = st->mode & S_IFMT;
+  np->nn->ifsock_record = 0;
+  layer_io_close (&np->nn->io_rd);
+  layer_io_close (&np->nn->io_rw);
+  node_changed (np);
+  node_set_stat (np, st);
 }

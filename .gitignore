@@ -5,3 +5,5 @@
 /overlayfs.stats
 /tests/check
 /tests/crash
+/overlayfs-fault.static
+/overlayfs-red-*.static

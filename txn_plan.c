@@ -242,6 +242,7 @@ plan_copyup (bool is_dir, bool with_data, bool detached, struct plan *p)
       add_obj (p, ST_SYNC, R_TMP0, SV_OLD);
       add_rename (p, R_STAGING, N_TMP0, R_SRC_DIR, N_SRC, true, SV_NEW);
       add_commit (p);
+      add_obj (p, ST_SET_TIMES, R_TMP0, SV_NEW);
     }
   else
     {
@@ -322,10 +323,12 @@ plan_rename_dir (const struct slot *src, const struct slot *dst,
   if (dst->visible == V_DIR && !dst->dir_empty)
     return ENOTEMPTY;
 
-  /* Linux M6: over a name that exists below, the directory must not
-     merge with it.  The marker changes nothing where the directory is
-     now, because an upper-only directory has nothing below it.  */
-  if (dst->lower_positive && src->upper != US_DIR_OPAQUE)
+  /* Linux M6: a directory moved into a merged parent is made opaque,
+     so that it cannot merge with a lower directory of its new name.
+     The marker changes nothing where the directory is now, because an
+     upper-only directory has nothing below it.  */
+  if ((dst->lower_positive || dst->parent_merged)
+      && src->upper != US_DIR_OPAQUE)
     {
       add_obj (p, ST_SET_OPAQUE, R_SRC_OBJ, SV_OLD);
       add_obj (p, ST_SYNC, R_SRC_OBJ, SV_OLD);

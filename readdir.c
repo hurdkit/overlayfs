@@ -85,9 +85,51 @@ open_destroy (struct peropen *po)
     }
 }
 
+static __thread struct node *truncate_for;
+
+void
+open_grant_truncate (struct node *np)
+{
+  truncate_for = np;
+}
+
+static error_t
+open_create (struct peropen *po)
+{
+  struct node *np = truncate_for;
+  struct ovl_open *st;
+
+  truncate_for = NULL;
+  if (np != po->np)
+    return 0;
+  error_t err = open_state (po, &st);
+  if (!err)
+    st->truncate_granted = true;
+  return err;
+}
+
+bool
+open_take_truncate (struct peropen *po)
+{
+  struct ovl_open *st;
+  bool granted = false;
+
+  pthread_mutex_lock (&open_lock);
+  for (st = *open_bucket (po); st && st->po != po; st = st->next)
+    ;
+  if (st)
+    {
+      granted = st->truncate_granted;
+      st->truncate_granted = false;
+    }
+  pthread_mutex_unlock (&open_lock);
+  return granted;
+}
+
 void
 open_init (void)
 {
+  netfs_peropen_create_hook = open_create;
   netfs_peropen_destroy_hook = open_destroy;
 }
 
@@ -141,6 +183,8 @@ build_entry (void *ctx, const struct layer_dirent *ent)
 	default:
 	  d_type = IFTODT (p.st.mode);
 	  e.real_ino = p.st.real_ino;
+	  if (b->dir->layer == OVL_UPPER)
+	    node_origin_check (p.st.real_ino, p.st.gen);
 	  layer_put (&p.obj);
 	}
     }
