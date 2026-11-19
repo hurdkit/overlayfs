@@ -503,7 +503,9 @@ netfs_attempt_link (struct iouser *user, struct node *dir, struct node *file,
      its data.  */
   node_lock (file);
   err = node_refresh_stat (file);
-  if (!err)
+  /* A dir_mkfile node has no name yet and belongs to whoever made it,
+     which for a caller with no user id at all is not the caller.  */
+  if (!err && !file->nn->fresh)
     err = link_allowed (user, &file->nn_stat);
   if (!err)
     err = copyup_ensure (file, COPYUP_DATA);
