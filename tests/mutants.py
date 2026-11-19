@@ -55,6 +55,10 @@ MUTANTS = [
      "  for (size_t at = 0; !err && !stuck && at < names.len;\n"
      "       at += strlen (names.buf + at) + 1)\n"
      "    err = staged_astray (env, names.buf + at, &stuck, log);\n", ""),
+    ("directory rename records the target for recovery though the plan "
+     "leaves it alone", "txn_plan.c",
+     "    | ((unlink_dst || move_dst_out) && dst->lower_positive ? GUARD_DST : 0);",
+     "    | (dst->lower_positive ? GUARD_DST : 0);"),
     ("file rename does not sync the new name before the whiteout", "txn_plan.c",
      "  add_dir_name (p, ST_SYNC, R_DST_DIR, N_NONE, SV_WINDOW);\n", ""),
     ("file rename puts the whiteout first", "txn_plan.c",

@@ -66,7 +66,7 @@ inode numbering) with the address sanitizer and runs their tests, including
 runs the code that plans and executes every change to the upper directory
 against an in-memory filesystem, stops it before each step, and checks what
 the next mount shows. See [What a crash can leave](#what-a-crash-can-leave).
-`python3 tests/mutants.py` breaks that code in 35 places and checks that
+`python3 tests/mutants.py` breaks that code in 37 places and checks that
 the matrix notices each.
 
 `make overlayfs.stats` builds a binary that counts the RPCs it sends to the
@@ -350,7 +350,7 @@ plans over 12 operations and 48 states of each name. Stopped before every
 layer mutation and every sync: 26,274 translator deaths, 180,000
 interrupted recoveries, 122,458 machine deaths with a subset of the
 unsynced changes lost (each once with a rename between two directories
-whole or missing, once with its two halves lost separately), 1,324,439 of
+whole or missing, once with its two halves lost separately), 1,324,424 of
 those with a second death inside the recovery, 48,448 injected failures,
 58,955 machine deaths after a failure that left the record in the work
 directory, and 39,752 after a recorded operation, one more operation on

@@ -759,13 +759,13 @@ is the only writer of node layer state.
    run again (180,000); the machine dies with every subset of the unsynced
    name changes missing, once with a rename between two directories whole
    or missing and once with its halves lost separately (122,458), and again
-   inside the recovery (1,324,439); each mutation and each sync is made to
+   inside the recovery (1,324,424); each mutation and each sync is made to
    fail, alone and with all later ones (48,448), and where a single failure
    leaves the guard, one more guarded plan is tried and the machine dies
    (58,955); a guarded plan ends or is recovered, the user links the
    renamed file back or renames it back, and the machine dies with the
    work directory unsynced (39,752). It takes about twelve seconds.
-   `tests/mutants.py` breaks the planners and the executor in 35 places,
+   `tests/mutants.py` breaks the planners and the executor in 37 places,
    one at a time, and requires the matrix to fail each time.
    The model is the weak part of this seam, so the next two exist.
 3. **Guest fault build.** `overlayfs-fault.static` is the same source with

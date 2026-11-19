@@ -38,8 +38,10 @@
        between two directories whole or missing, and with it as two
        changes, one per directory.  In the second run, where the
        operation is itself one such rename in upper, the states the
-       upper filesystem's own rename can leave are accepted too: the
-       object under both names, or under neither.  After a finished
+       upper filesystem's own rename can leave are accepted too, once
+       the rename was sent: the object under both names, or under
+       neither; and with the target gone as well only where the plan
+       had moved the target away.  After a finished
        plan no directory may be left with a name in the staging
        directory and one in upper, in any subset: the next mount
        empties what it finds in the staging directory;
@@ -701,17 +703,33 @@ legal (const struct view *v, bool lenient)
 /* The plan renames the source to the target with one rename in upper,
    between two directories.  */
 static bool plan_renames_across;
+/* It first moves the target it replaces out of the way.  */
+static bool plan_moves_target_out;
+
+/* Has the logged run sent a rename between two directories of upper?
+   The plan sends that one, and so does a recovery that finishes it.  */
+static bool
+log_renames_across (int staging)
+{
+  for (unsigned k = 0; k < model_nlog; k++)
+    if (model_log[k].type == MO_RENAME && model_log[k].dir != model_log[k].dir2
+	&& model_log[k].dir != staging && model_log[k].dir2 != staging)
+      return true;
+  return false;
+}
 
 /* What a machine crash makes of that one rename when it keeps the
    change to one directory only: both names, or the source gone with
-   the target as it was or already cleared for the rename.  The overlay
-   cannot be more durable than its upper filesystem's own rename.  */
+   the target as it was.  Where the plan had moved the target away, the
+   source and the target can both be gone.  None of this can be before
+   the rename was sent (ISSUED).  The overlay cannot be more durable
+   than its upper filesystem's own rename.  */
 static bool
-rename_torn (const struct view *v, const struct run *r)
+rename_torn (const struct view *v, const struct run *r, bool issued)
 {
   struct view t;
 
-  if (!plan_renames_across || !model_torn_renames)
+  if (!plan_renames_across || !model_torn_renames || !issued)
     return false;
   t = VN;
   for (int i = 0; i < V0.n; i++)
@@ -724,6 +742,8 @@ rename_torn (const struct view *v, const struct run *r)
   view_remove (&t, "p/n");
   if (view_eq (v, &t, NULL))
     return true;
+  if (!plan_moves_target_out)
+    return false;
   view_remove (&t, dst_path (r));
   return view_eq (v, &t, NULL);
 }
@@ -804,7 +824,7 @@ label_holds (const struct view *v, unsigned done)
    recovery had not synced.  */
 static void
 check_m2_recovery (const struct run *r, const struct model *base, unsigned at,
-		   uint32_t drop)
+		   uint32_t drop, bool issued)
 {
   static struct model stopped;
   static struct mop log_stopped[MLOG_MAX];
@@ -829,6 +849,8 @@ check_m2_recovery (const struct run *r, const struct model *base, unsigned at,
       stopped = model;
       nlog = model_nlog;
       memcpy (log_stopped, model_log, sizeof log_stopped);
+      bool issued_now = issued
+	|| log_renames_across (env.staging.o.handle - 1);
       loose = model_machine_died (base, 0);
       for (uint32_t drop2 = 0; drop2 < 1u << loose; drop2++)
 	{
@@ -839,7 +861,7 @@ check_m2_recovery (const struct run *r, const struct model *base, unsigned at,
 	  mount ();
 	  view_take (&got, 0);
 	  n_m2_recovery++;
-	  if (!legal (&got, true) && !rename_torn (&got, r))
+	  if (!legal (&got, true) && !rename_torn (&got, r, issued_now))
 	    {
 	      char what[200];
 	      snprintf (what, sizeof what, "M2: machine dies before mutation "
@@ -1011,6 +1033,7 @@ check_after_failure (const struct run *r, const struct model *s0)
   live = model;
   nlog = model_nlog;
   memcpy (log_live, model_log, sizeof log_live);
+  bool issued = log_renames_across (env.staging.o.handle - 1);
   for (int torn = 0; torn < 2; torn++)
     {
       model_torn_renames = torn;
@@ -1030,7 +1053,7 @@ check_after_failure (const struct run *r, const struct model *s0)
 	  view_take (&got, 0);
 	  view_remove (&got, "q/w");
 	  n_after_fail++;
-	  if (!legal (&got, true) && !rename_torn (&got, r))
+	  if (!legal (&got, true) && !rename_torn (&got, r, issued))
 	    {
 	      char what[160];
 	      snprintf (what, sizeof what, "a step failed after the commit and "
@@ -1089,11 +1112,15 @@ check_run (const struct run *r)
       complain ("the whole plan does not give the new view", &got);
       return;
     }
-  plan_renames_across = false;
+  plan_renames_across = plan_moves_target_out = false;
   for (unsigned i = 0; i < out.plan.nsteps; i++)
     if (out.plan.steps[i].op == ST_RENAME && out.plan.steps[i].dir == R_SRC_DIR
 	&& out.plan.steps[i].dir2 == R_DST_DIR && !r->same_dir)
       plan_renames_across = true;
+    else if (out.plan.steps[i].op == ST_RENAME
+	     && out.plan.steps[i].dir == R_DST_DIR
+	     && out.plan.steps[i].dir2 == R_STAGING)
+      plan_moves_target_out = true;
   if (txn_recover (&the_mut, &env, NULL))
     fail ("recovery after a finished plan fails");
   view_take (&got, 0);
@@ -1116,6 +1143,7 @@ check_run (const struct run *r)
       crashed = model;
       nlog_saved = model_nlog;
       memcpy (log_saved, model_log, sizeof log_saved);
+      bool issued = log_renames_across (env0.staging.o.handle - 1);
 
       /* M1.  */
       model_translator_died ();
@@ -1189,7 +1217,7 @@ check_run (const struct run *r)
 	      mount ();
 	      view_take (&got, 0);
 	      n_m2++;
-	      if (!legal (&got, true) && !rename_torn (&got, r))
+	      if (!legal (&got, true) && !rename_torn (&got, r, issued))
 		{
 		  char what[96];
 		  snprintf (what, sizeof what, "M2%s: machine dies before "
@@ -1198,7 +1226,7 @@ check_run (const struct run *r)
 			    loose);
 		  complain (what, &got);
 		}
-	      check_m2_recovery (r, &m2base, at, drop);
+	      check_m2_recovery (r, &m2base, at, drop, issued);
 	    }
 	}
     }
