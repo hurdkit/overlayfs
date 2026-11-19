@@ -336,28 +336,28 @@ purge_staged (struct mut *m, struct txn_env *env, const char *name,
 
 static error_t
 guard_publish (struct mut *m, struct txn_env *env, const struct txn_args *a,
-	       unsigned which)
+	       unsigned flags)
 {
   struct guard_slot *slots = calloc (2, sizeof *slots);
   char *buf = malloc (GUARD_FILE_MAX);
   struct upper_obj file = { { 0, 0 } };
   struct layer_io io = { 0, 0 };
-  unsigned n = 0;
   size_t len = 0, done;
   error_t err = slots && buf ? 0 : ENOMEM;
 
-  if (!err && (which & GUARD_SRC))
+  if (!err)
     {
-      snprintf (slots[n].path, sizeof slots[n].path, "%s", a->src_path);
-      snprintf (slots[n++].name, sizeof slots[0].name, "%s", a->src_name);
+      snprintf (slots[0].path, sizeof slots[0].path, "%s", a->src_path);
+      snprintf (slots[0].name, sizeof slots[0].name, "%s", a->src_name);
+      if (flags & GUARD_RENAME)
+	{
+	  snprintf (slots[1].path, sizeof slots[1].path, "%s", a->dst_path);
+	  snprintf (slots[1].name, sizeof slots[1].name, "%s", a->dst_name);
+	}
+      len = guard_encode (flags, slots, buf, GUARD_FILE_MAX);
+      if (len == 0)
+	err = ENAMETOOLONG;
     }
-  if (!err && (which & GUARD_DST))
-    {
-      snprintf (slots[n].path, sizeof slots[n].path, "%s", a->dst_path);
-      snprintf (slots[n++].name, sizeof slots[0].name, "%s", a->dst_name);
-    }
-  if (!err && (len = guard_encode (slots, n, buf, GUARD_FILE_MAX)) == 0)
-    err = ENAMETOOLONG;
 
   if (!err)
     err = layer_mkfile (&env->work, 0600, &file);
@@ -373,8 +373,8 @@ guard_publish (struct mut *m, struct txn_env *env, const struct txn_args *a,
   layer_io_close (&io);
   if (!err)
     err = layer_sync (&file.o, true);
-  /* A record left by a plan that could not remove it lists slots that
-     the plan filled before it ended, so replacing it loses nothing.  */
+  /* A record left by a plan that could not remove it describes a state
+     that plan has left behind, so replacing it loses nothing.  */
   if (!err)
     err = layer_link (m, &env->work, OVL_GUARD_NAME, &file, LINK_REPLACE);
   if (!err)
@@ -435,13 +435,43 @@ walk_upper (struct txn_env *env, const char *path, struct upper_obj *out,
   return 0;
 }
 
+/* One slot of the record as it is on disk now.  */
+struct guarded
+{
+  struct upper_obj dir;
+  bool exists;                /* the directory is there */
+  enum probe_kind kind;
+  struct ovl_stat st;
+};
+
+static error_t
+guarded_look (struct txn_env *env, const struct guard_slot *slot,
+	      struct guarded *g)
+{
+  struct probe p;
+  error_t err = walk_upper (env, slot->path, &g->dir, &g->exists);
+
+  g->kind = PR_ABSENT;
+  if (err || !g->exists)
+    return err;
+  layer_probe (&g->dir.o, slot->name, false, &p);
+  if (p.kind == PR_ERROR)
+    return p.err;
+  if (p.kind == PR_NONDIR || p.kind == PR_DIR)
+    layer_put (&p.obj);
+  g->kind = p.kind;
+  g->st = p.st;
+  return 0;
+}
+
 static error_t
 guard_resolve (struct mut *m, struct txn_env *env)
 {
   struct guard_slot *slots = NULL;
+  struct guarded g[2] = { { .exists = false }, { .exists = false } };
   struct layer_io io = { 0, 0 };
+  unsigned flags = 0, n = 0;
   char *buf = NULL;
-  unsigned n = 0;
   struct probe p;
   size_t len;
   error_t err;
@@ -474,31 +504,50 @@ guard_resolve (struct mut *m, struct txn_env *env)
   layer_io_close (&io);
   layer_put (&p.obj);
   if (!err)
-    err = guard_decode (buf, len, slots, &n);
-
+    err = guard_decode (buf, len, &flags, slots, &n);
   for (unsigned i = 0; !err && i < n; i++)
-    {
-      struct upper_obj dir;
-      bool exists;
+    err = guarded_look (env, &slots[i], &g[i]);
 
-      err = walk_upper (env, slots[i].path, &dir, &exists);
-      if (err || !exists)
-	continue;
-      layer_probe (&dir.o, slots[i].name, false, &p);
-      if (p.kind == PR_ERROR)
-	err = p.err;
-      else if (p.kind != PR_ABSENT && p.kind != PR_WHITEOUT)
-	layer_put (&p.obj);
-      if (!err && recover_decide (true, upper_slot_of (p.kind))
-	  == GA_LINK_WHITEOUT)
+  /* Each change is synced before the record that asked for it goes.  */
+  if (!err && (flags & GUARD_RENAME) && g[0].exists && g[1].exists)
+    {
+      if (g[0].kind == PR_NONDIR && g[1].kind == PR_NONDIR
+	  && g[0].st.real_ino == g[1].st.real_ino
+	  && g[0].st.gen == g[1].st.gen)
 	{
-	  err = link_whiteout (m, env, &dir, slots[i].name, LINK_EXCL);
-	  /* The whiteout must outlive the record that asked for it.  */
+	  /* A file under both names: the whiteout was the step left.  */
+	  err = link_whiteout (m, env, &g[0].dir, slots[0].name,
+			       LINK_REPLACE);
 	  if (!err)
-	    err = layer_sync (&dir.o, true);
+	    err = layer_sync (&g[0].dir.o, true);
+	  g[0].kind = PR_WHITEOUT;
 	}
-      layer_put (&dir.o);
+      else if (g[0].kind == PR_DIR && g[1].kind == PR_ABSENT
+	       && layer_rename (m, &g[0].dir, slots[0].name, &g[1].dir,
+				slots[1].name, true) == 0)
+	{
+	  /* The directory had not moved yet.  If the filesystem refuses
+	     the move now, the rules below still leave no slot bare.  */
+	  err = layer_sync (&g[0].dir.o, true);
+	  if (!err)
+	    err = layer_sync (&g[1].dir.o, true);
+	  g[0].kind = PR_ABSENT;
+	  g[1].kind = PR_DIR;
+	}
     }
+  for (unsigned i = 0; !err && i < n; i++)
+    if ((flags & (i == 0 ? GUARD_SRC : GUARD_DST))
+	&& recover_decide (g[i].exists, upper_slot_of (g[i].kind))
+	== GA_LINK_WHITEOUT)
+      {
+	err = link_whiteout (m, env, &g[i].dir, slots[i].name, LINK_EXCL);
+	if (!err)
+	  err = layer_sync (&g[i].dir.o, true);
+      }
+
+  for (unsigned i = 0; i < 2; i++)
+    if (g[i].exists && g[i].dir.o.handle)
+      layer_put (&g[i].dir.o);
   free (slots);
   free (buf);
   if (!err)
@@ -658,8 +707,10 @@ changes_names (enum step_op op)
 }
 
 /* Put back what the steps before the commit changed in upper, newest
-   first.  Only a rename and the unlink of a whiteout come before a
-   commit, and each has an exact inverse.  */
+   first.  A rename, the unlink of a whiteout, and a link into a free
+   slot come before a commit, and each has an exact inverse.  A link
+   that replaced a file has none; txn_run does not come here after
+   one.  */
 static error_t
 undo (struct mut *m, struct txn_env *env, const struct plan *p,
       unsigned first, unsigned failed, struct txn_args *a)
@@ -676,6 +727,9 @@ undo (struct mut *m, struct txn_env *env, const struct plan *p,
       else if (s->op == ST_UNLINK)
 	err = link_whiteout (m, env, ref_obj (env, a, s->dir),
 			     ref_name (a, s->name), LINK_EXCL);
+      else if (s->op == ST_LINK)
+	err = layer_unlink (m, ref_obj (env, a, s->dir),
+			    ref_name (a, s->name));
     }
   if (!err && a->guard_set)
     {
@@ -707,6 +761,18 @@ txn_run (struct mut *m, struct txn_env *env, const struct plan *p,
   for (i = first; i < end; i++)
     {
       err = run_step (m, env, &p->steps[i], a);
+      /* Past the step that cannot be undone the only way is forward:
+	 one more try, as recovery would make.  */
+      if (err && i <= p->commit && p->irreversible < i)
+	{
+	  error_t again = run_step (m, env, &p->steps[i], a);
+	  if (again)
+	    {
+	      env->failed = true;
+	      return err;
+	    }
+	  err = 0;
+	}
       if (err)
 	break;
       a->done = i + 1;

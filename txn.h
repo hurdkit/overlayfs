@@ -46,23 +46,37 @@
    inside a GUARD.
 
    THE GUARD RECORD
-   A file named OVL_GUARD_NAME in --workdir that lists at most two slots
-   as (path of the directory below the upper root, name).  It means
-   "this slot must not be absent".  It is written to an unnamed file,
-   synced, published by one link and the work directory synced, so it
-   is never seen half written and is durable before the window opens.
-   It is unlinked when the plan ends, after the directories the plan
-   changed were synced.  mut_lock makes plans serial, so one record is
-   enough.  Recovery at mount: for each listed slot whose directory
-   still exists and whose name is absent, link a whiteout there; then
-   unlink the record.  That rolls a window back to the old view or
-   forward to the new one, whichever has a whiteout at that slot.
+   A file named OVL_GUARD_NAME in --workdir that lists one or two slots
+   as (path of the directory below the upper root, name), with flags
+   that say what the plan is in the middle of:
+     GUARD_SRC, GUARD_DST  that slot must not be absent: it hides a
+			   lower name.
+     GUARD_RENAME          the first slot is being renamed to the second.
+   It is written to an unnamed file, synced, published by one link and
+   the work directory synced, so it is never seen half written and is
+   durable before the window opens.  It is unlinked when the plan ends,
+   after the directories the plan changed were synced.  mut_lock makes
+   plans serial, so one record is enough.
+
+   Recovery at mount reads the state that exists and applies these
+   rules, in this order; then it unlinks the record.
+     rename, both slots name one upper inode    link a whiteout over the
+						first: the rename of a
+						file is finished
+     rename, first is a directory, second free  rename it: the rename of
+						a directory is finished
+     a slot that must not be absent is absent   link a whiteout there
+   Each rule leaves a state in which it does nothing, so recovery can
+   be interrupted and run again.  Every window therefore ends in the
+   old view or the new one, never in between.
 
    AFTER A FAILED STEP
-   Before the commit, the executor undoes the renames and unlinks it
-   made, newest first, and removes the guard.  If an undo fails, or the
-   guard cannot be removed, it leaves the guard for the next mount and
-   sets env->failed; the shell then refuses every write until the
+   Before the commit, the executor undoes the renames, links and
+   unlinks it made, newest first, and removes the guard.  One step
+   cannot be undone, a link that replaced a file; a plan names it, and a
+   step that fails after it is tried once more instead, as recovery
+   would.  If that or an undo fails, the guard stays for the next mount
+   and env->failed is set; the shell then refuses every write until the
    overlay is mounted again.  After the commit nothing is undone: the
    error is returned and *COMMITTED tells the shell to follow the disk.  */
 
@@ -167,14 +181,9 @@ enum step_op
 enum step_view
 {
   SV_OLD,                     /* unchanged */
-  SV_WINDOW,                  /* a guarded slot is absent on disk: recovery
-				 makes it old, new, or SV_TARGET_GONE */
-  SV_BOTH_NAMES,              /* rename of a file whose name exists below:
-				 source and target both name the one
-				 upper inode */
-  SV_TARGET_GONE,             /* rename of a directory onto an empty
-				 directory: the target is removed and the
-				 source still in place */
+  SV_WINDOW,                  /* inside a guard: upper is in a state no
+				 client may see for long, and recovery
+				 makes it the old view or the new one */
   SV_NEW,                     /* the result */
 };
 
@@ -191,8 +200,9 @@ enum step_ref
 
 enum step_name { N_NONE, N_SRC, N_DST, N_TMP0, N_TMP1 };
 
-#define GUARD_SRC 1u
-#define GUARD_DST 2u
+#define GUARD_SRC 1u          /* the source slot must not be absent */
+#define GUARD_DST 2u          /* the target slot must not be absent */
+#define GUARD_RENAME 4u       /* the source is being renamed to the target */
 
 struct step
 {
@@ -201,7 +211,7 @@ struct step
   enum step_name name, name2;
   enum link_mode link_mode;   /* ST_LINK */
   bool excl;                  /* ST_RENAME */
-  unsigned guard;             /* ST_GUARD_SET: GUARD_SRC | GUARD_DST */
+  unsigned guard;             /* ST_GUARD_SET: GUARD_* flags */
   enum step_view after;
 };
 
@@ -214,6 +224,9 @@ struct plan
      is not undone.  Equal to nsteps for a plan that publishes nothing
      (the copy-up of an unlinked open file).  */
   unsigned commit;
+  /* Index of the one step before the commit that cannot be undone (a
+     link that replaced a file), or PLAN_MAX_STEPS.  */
+  unsigned irreversible;
   struct step steps[PLAN_MAX_STEPS];
 };
 
@@ -317,14 +330,19 @@ error_t txn_run (struct mut *m, struct txn_env *env, const struct plan *p,
 enum guard_action { GA_NOTHING, GA_LINK_WHITEOUT };
 enum guard_action recover_decide (bool dir_exists, enum upper_slot slot);
 
-/* The guard record.  Pure; the parser treats the bytes as hostile.  */
+/* The guard record.  Pure; the parser treats the bytes as hostile.
+   FLAGS with GUARD_RENAME has two slots, source then target; without
+   it one slot.  */
 struct guard_slot { char path[TXN_PATH_MAX]; char name[OVL_NAME_MAX + 1]; };
-size_t guard_encode (const struct guard_slot *slots, unsigned n, char *buf,
-		     size_t size);
-error_t guard_decode (const char *buf, size_t len, struct guard_slot *slots,
-		      unsigned *n);
+size_t guard_encode (unsigned flags, const struct guard_slot *slots,
+		     char *buf, size_t size);
+error_t guard_decode (const char *buf, size_t len, unsigned *flags,
+		      struct guard_slot *slots, unsigned *n);
 
-/* Resolve the guard, then wipe the staging directory.  Idempotent: a
+/* Resolve the guard by the rules at the top of this file, then wipe the
+   staging directory.  A directory rename that recovery cannot finish
+   (the upper filesystem refuses it) falls back to the third rule: the
+   target stays removed.  Idempotent: a
    crash anywhere inside it and a second run give the same result.  The
    wipe removes whiteouts, markers and directories that become empty.
    It never removes anything else: no plan puts a regular file there, so

@@ -95,10 +95,13 @@ add_obj (struct plan *p, enum step_op op, enum step_ref obj,
   add (p, op, after)->obj = obj;
 }
 
+/* With a rename under way recovery may finish it, from the moment the
+   record is published.  */
 static void
-add_guard (struct plan *p, unsigned slots)
+add_guard (struct plan *p, unsigned flags)
 {
-  add (p, ST_GUARD_SET, SV_OLD)->guard = slots;
+  add (p, ST_GUARD_SET, flags & GUARD_RENAME ? SV_WINDOW : SV_OLD)->guard
+    = flags;
 }
 
 static void
@@ -106,6 +109,7 @@ plan_init (struct plan *p)
 {
   p->nsteps = 0;
   p->commit = 0;
+  p->irreversible = PLAN_MAX_STEPS;
 }
 
 error_t
@@ -285,15 +289,21 @@ plan_rename_file (const struct slot *src, const struct slot *dst,
   /* The source name exists below, so it needs a whiteout.  A rename
      would leave the slot empty and show the stale lower file.  Two
      links never do: first the target names the file too, then the
-     whiteout takes the source name.  The first link is the commit: the
-     target has been replaced and both names reach the data.  It is
+     whiteout takes the source name.  In between both names reach the
+     data.  The guard says a rename is under way, so that a crash there
+     ends in the new view and not with both names.  The first link is
      synced before the source name goes, or a machine crash could keep
      the whiteout and lose the only name of the file.  */
+  add_guard (p, GUARD_RENAME);
   add_link (p, R_DST_DIR, N_DST, R_SRC_OBJ,
-	    dst_empty_slot ? LINK_EXCL : LINK_REPLACE, SV_BOTH_NAMES);
-  add_commit (p);
-  add_dir_name (p, ST_SYNC, R_DST_DIR, N_NONE, SV_BOTH_NAMES);
+	    dst_empty_slot ? LINK_EXCL : LINK_REPLACE, SV_WINDOW);
+  if (!dst_empty_slot)
+    p->irreversible = p->nsteps - 1;
+  add_dir_name (p, ST_SYNC, R_DST_DIR, N_NONE, SV_WINDOW);
   add_link (p, R_SRC_DIR, N_SRC, R_WHITEOUT, LINK_REPLACE, SV_NEW);
+  add_commit (p);
+  add_dir_name (p, ST_SYNC, R_SRC_DIR, N_NONE, SV_NEW);
+  add (p, ST_GUARD_CLEAR, SV_NEW);
   return 0;
 }
 
@@ -311,10 +321,12 @@ plan_rename_dir (const struct slot *src, const struct slot *dst,
      but when a step that can fail follows, the undo must be able to put
      the target back.  */
   bool move_dst_out = dst_is_dir && (!dst->upper_bare || src_needs_whiteout);
-  bool dst_window = (unlink_dst || move_dst_out) && dst->lower_positive;
-  unsigned guard = (src_needs_whiteout ? GUARD_SRC : 0)
-    | (dst_window ? GUARD_DST : 0);
-  enum step_view gap;
+  /* More than the one rename: a guard says a rename is under way, so
+     that recovery finishes it whichever step the crash came after.  */
+  bool guarded = src_needs_whiteout || unlink_dst || move_dst_out;
+  unsigned guard = !guarded ? 0 : GUARD_RENAME
+    | (src_needs_whiteout ? GUARD_SRC : 0)
+    | ((unlink_dst || move_dst_out) && dst->lower_positive ? GUARD_DST : 0);
 
   if (slot_dir_has_lower (src))
     return EXDEV;
@@ -336,11 +348,10 @@ plan_rename_dir (const struct slot *src, const struct slot *dst,
   if (guard)
     add_guard (p, guard);
 
-  gap = dst_window ? SV_WINDOW : move_dst_out ? SV_TARGET_GONE : SV_OLD;
   if (unlink_dst)
-    add_dir_name (p, ST_UNLINK, R_DST_DIR, N_DST, gap);
+    add_dir_name (p, ST_UNLINK, R_DST_DIR, N_DST, SV_WINDOW);
   else if (move_dst_out)
-    add_rename (p, R_DST_DIR, N_DST, R_STAGING, N_TMP1, true, gap);
+    add_rename (p, R_DST_DIR, N_DST, R_STAGING, N_TMP1, true, SV_WINDOW);
 
   add_rename (p, R_SRC_DIR, N_SRC, R_DST_DIR, N_DST,
 	      !(dst_is_dir && !move_dst_out),
@@ -383,11 +394,18 @@ recover_decide (bool dir_exists, enum upper_slot slot)
 
 /* ---- the guard record ----
 
-   "ovlguard1\n", a count byte, then per slot the path and the name,
+   "ovlguard2\n", a flags byte, then per slot the path and the name,
    each as a 16-bit little-endian length and that many bytes.  */
 
-static const char guard_magic[] = "ovlguard1\n";
+static const char guard_magic[] = "ovlguard2\n";
 #define GUARD_MAGIC_LEN (sizeof guard_magic - 1)
+#define GUARD_FLAGS (GUARD_SRC | GUARD_DST | GUARD_RENAME)
+
+static unsigned
+guard_slots (unsigned flags)
+{
+  return flags & GUARD_RENAME ? 2 : 1;
+}
 
 static bool
 put_string (char *buf, size_t size, size_t *pos, const char *s)
@@ -403,16 +421,16 @@ put_string (char *buf, size_t size, size_t *pos, const char *s)
 }
 
 size_t
-guard_encode (const struct guard_slot *slots, unsigned n, char *buf,
+guard_encode (unsigned flags, const struct guard_slot *slots, char *buf,
 	      size_t size)
 {
   size_t pos = GUARD_MAGIC_LEN;
 
-  if (size < pos + 1 || n > 2)
+  if (size < pos + 1 || flags == 0 || (flags & ~GUARD_FLAGS))
     return 0;
   memcpy (buf, guard_magic, pos);
-  buf[pos++] = n;
-  for (unsigned i = 0; i < n; i++)
+  buf[pos++] = flags;
+  for (unsigned i = 0; i < guard_slots (flags); i++)
     if (!put_string (buf, size, &pos, slots[i].path)
 	|| !put_string (buf, size, &pos, slots[i].name))
       return 0;
@@ -435,17 +453,18 @@ get_string (const char *buf, size_t len, size_t *pos, char *out, size_t max)
 }
 
 error_t
-guard_decode (const char *buf, size_t len, struct guard_slot *slots,
-	      unsigned *n)
+guard_decode (const char *buf, size_t len, unsigned *flags,
+	      struct guard_slot *slots, unsigned *n)
 {
   size_t pos = GUARD_MAGIC_LEN;
 
   if (len < pos + 1 || memcmp (buf, guard_magic, pos) != 0)
     return EIO;
-  unsigned count = (unsigned char) buf[pos++];
-  if (count > 2)
+  unsigned f = (unsigned char) buf[pos++];
+  if (f == 0 || (f & ~GUARD_FLAGS)
+      || (!(f & GUARD_RENAME) && (f & GUARD_DST)))
     return EIO;
-  for (unsigned i = 0; i < count; i++)
+  for (unsigned i = 0; i < guard_slots (f); i++)
     {
       if (!get_string (buf, len, &pos, slots[i].path, sizeof slots[i].path)
 	  || !get_string (buf, len, &pos, slots[i].name,
@@ -460,6 +479,7 @@ guard_decode (const char *buf, size_t len, struct guard_slot *slots,
     }
   if (pos != len)
     return EIO;
-  *n = count;
+  *flags = f;
+  *n = guard_slots (f);
   return 0;
 }

@@ -29,11 +29,12 @@
      - runs the plan and compares;
      - M1: stops the plan before each layer mutation, lets the
        translator die, mounts again, and requires the view the label of
-       the last finished step names; then crashes the recovery itself
+       the last finished step names (old, new, or either inside a
+       window); then crashes the recovery itself
        at each of its mutations and requires the same view;
      - M2: at each of those points, and at the end, drops every subset
        of the name changes that were not synced, mounts, and requires
-       the old view, the new view, or the named third state;
+       the old view or the new view;
      - fails each layer mutation in turn, and separately that one and
        all after it, and requires a legal view at once (first case) and
        after the next mount (both).
@@ -587,15 +588,13 @@ dir_has_lower (const char *path)
 }
 
 /* Returns the errno the operation must give, or 0 with *VN the view
-   after it.  *BOTH and *GONE are the two third states of a rename.  */
+   after it.  */
 static error_t
-expect (const struct run *r, const struct view *v0, struct view *vn,
-	struct view *both, struct view *gone)
+expect (const struct run *r, const struct view *v0, struct view *vn)
 {
   const struct vent *src = view_find (v0, "p/n"), *dst;
-  struct vent moved;
 
-  *vn = *both = *gone = *v0;
+  *vn = *v0;
   switch (r->op)
     {
     case OP_UNLINK:
@@ -656,12 +655,7 @@ expect (const struct run *r, const struct view *v0, struct view *vn,
 	}
       else if (dst && dst->kind == 'd')
 	return EISDIR;
-      moved = *src;
       view_move (vn, "p/n", dst_path (r));
-      view_remove (gone, dst_path (r));
-      view_remove (both, dst_path (r));
-      if (moved.kind == 'f')
-	view_add (both, dst_path (r), 'f', moved.data, moved.mode, moved.uid);
       return 0;
     default:
       abort ();
@@ -670,25 +664,14 @@ expect (const struct run *r, const struct view *v0, struct view *vn,
 
 /* ---- the checks ---- */
 
-static struct view V0, VN, VBOTH, VGONE;
+static struct view V0, VN;
 static const char *new_path;    /* the object the operation makes new */
-
-static bool
-plan_has (enum step_view label)
-{
-  for (unsigned i = 0; i < out.plan.nsteps; i++)
-    if (out.plan.steps[i].after == label)
-      return true;
-  return false;
-}
 
 static bool
 legal (const struct view *v, bool lenient)
 {
-  return view_eq (v, &V0, NULL) || view_eq (v, &VN, lenient ? new_path : NULL)
-    || (plan_has (SV_BOTH_NAMES) && view_eq (v, &VBOTH, NULL))
-    || ((plan_has (SV_TARGET_GONE) || plan_has (SV_WINDOW))
-	&& view_eq (v, &VGONE, NULL));
+  return view_eq (v, &V0, NULL)
+    || view_eq (v, &VN, lenient ? new_path : NULL);
 }
 
 static void
@@ -722,11 +705,8 @@ label_holds (const struct view *v, unsigned done)
     {
     case SV_OLD: return view_eq (v, &V0, NULL);
     case SV_NEW: return view_eq (v, &VN, NULL);
-    case SV_BOTH_NAMES: return view_eq (v, &VBOTH, NULL);
-    case SV_TARGET_GONE: return view_eq (v, &VGONE, NULL);
     case SV_WINDOW:
-      return view_eq (v, &V0, NULL) || view_eq (v, &VN, NULL)
-	|| view_eq (v, &VGONE, NULL);
+      return view_eq (v, &V0, NULL) || view_eq (v, &VN, NULL);
     }
   return false;
 }
@@ -805,7 +785,7 @@ check_run (const struct run *r)
   env0 = env;
   view_take (&V0, 0);
   view_take (&v_low, 1);
-  want = expect (r, &V0, &VN, &VBOTH, &VGONE);
+  want = expect (r, &V0, &VN);
   new_path = r->op == OP_CREATE || r->op == OP_CREATE_REPLACE
     || r->op == OP_MKDIR ? "p/n" : NULL;
 
@@ -942,10 +922,7 @@ check_run (const struct run *r)
 	view_take (&got, 0);
 	if (!from)
 	  {
-	    bool ok = out.committed
-	      ? view_eq (&got, &VN, NULL)
-	      || (plan_has (SV_BOTH_NAMES) && view_eq (&got, &VBOTH, NULL))
-	      : view_eq (&got, &V0, NULL);
+	    bool ok = view_eq (&got, out.committed ? &VN : &V0, NULL);
 	    if (env.failed)
 	      fail ("one failed mutation (%u) stops all writes", at);
 	    if (!ok)
@@ -979,7 +956,7 @@ test_guard_record (void)
 {
   struct guard_slot in[2], back[2];
   char buf[2 * TXN_PATH_MAX];
-  unsigned n = 0;
+  unsigned n = 0, flags = 0;
 
   context = "guard record";
   memset (in, 0, sizeof in);
@@ -987,23 +964,30 @@ test_guard_record (void)
   strcpy (in[0].name, "na\nme");
   strcpy (in[1].path, "");
   strcpy (in[1].name, "x");
-  size_t len = guard_encode (in, 2, buf, sizeof buf);
-  if (len == 0 || guard_decode (buf, len, back, &n) || n != 2
-      || strcmp (back[0].path, in[0].path) || strcmp (back[0].name, in[0].name)
+  size_t len = guard_encode (GUARD_RENAME | GUARD_SRC, in, buf, sizeof buf);
+  if (len == 0 || guard_decode (buf, len, &flags, back, &n) || n != 2
+      || flags != (GUARD_RENAME | GUARD_SRC) || strcmp (back[0].path, in[0].path) || strcmp (back[0].name, in[0].name)
       || strcmp (back[1].path, "") || strcmp (back[1].name, "x"))
     fail ("round trip");
   for (size_t cut = 0; cut < len; cut++)
-    if (guard_decode (buf, cut, back, &n) == 0)
+    if (guard_decode (buf, cut, &flags, back, &n) == 0)
       fail ("a record cut at %zu bytes is accepted", cut);
   buf[len] = 'x';
-  if (guard_decode (buf, len + 1, back, &n) == 0)
+  if (guard_decode (buf, len + 1, &flags, back, &n) == 0)
     fail ("trailing bytes are accepted");
+  for (unsigned bad = 0; bad < 256; bad++)
+    if (bad == 0 || bad > 7 || (!(bad & GUARD_RENAME) && (bad & GUARD_DST)))
+      {
+	buf[sizeof "ovlguard2\n" - 1] = bad;
+	if (guard_decode (buf, len, &flags, back, &n) == 0)
+	  fail ("the flags %#x are accepted", bad);
+      }
   static const char *const bad[] = { "", ".", "..", "a/b", OVL_OPAQUE_NAME };
   for (unsigned i = 0; i < 5; i++)
     {
       strcpy (in[0].name, bad[i]);
-      len = guard_encode (in, 1, buf, sizeof buf);
-      if (len && guard_decode (buf, len, back, &n) == 0)
+      len = guard_encode (GUARD_SRC, in, buf, sizeof buf);
+      if (len && guard_decode (buf, len, &flags, back, &n) == 0)
 	fail ("the name '%s' is accepted", bad[i]);
     }
 

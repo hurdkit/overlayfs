@@ -21,17 +21,38 @@ MUTANTS = [
      "      add_rename (p, R_STAGING, N_TMP0, R_SRC_DIR, N_SRC, true, SV_NEW);\n"
      "      add_commit (p);\n      add_obj (p, ST_SET_TIMES"),
     ("file rename does not sync the new name before the whiteout", "txn_plan.c",
-     "  add_dir_name (p, ST_SYNC, R_DST_DIR, N_NONE, SV_BOTH_NAMES);\n", ""),
+     "  add_dir_name (p, ST_SYNC, R_DST_DIR, N_NONE, SV_WINDOW);\n", ""),
     ("file rename puts the whiteout first", "txn_plan.c",
      "  add_link (p, R_DST_DIR, N_DST, R_SRC_OBJ,\n"
-     "\t    dst_empty_slot ? LINK_EXCL : LINK_REPLACE, SV_BOTH_NAMES);\n"
-     "  add_commit (p);\n"
-     "  add_dir_name (p, ST_SYNC, R_DST_DIR, N_NONE, SV_BOTH_NAMES);\n"
-     "  add_link (p, R_SRC_DIR, N_SRC, R_WHITEOUT, LINK_REPLACE, SV_NEW);",
+     "\t    dst_empty_slot ? LINK_EXCL : LINK_REPLACE, SV_WINDOW);\n"
+     "  if (!dst_empty_slot)\n    p->irreversible = p->nsteps - 1;\n"
+     "  add_dir_name (p, ST_SYNC, R_DST_DIR, N_NONE, SV_WINDOW);\n"
+     "  add_link (p, R_SRC_DIR, N_SRC, R_WHITEOUT, LINK_REPLACE, SV_NEW);\n"
+     "  add_commit (p);",
      "  add_link (p, R_SRC_DIR, N_SRC, R_WHITEOUT, LINK_REPLACE, SV_NEW);\n"
      "  add_link (p, R_DST_DIR, N_DST, R_SRC_OBJ,\n"
-     "\t    dst_empty_slot ? LINK_EXCL : LINK_REPLACE, SV_BOTH_NAMES);\n"
+     "\t    dst_empty_slot ? LINK_EXCL : LINK_REPLACE, SV_WINDOW);\n"
      "  add_commit (p);"),
+    ("file rename has no guard, so a crash can leave both names", "txn_plan.c",
+     "  add_guard (p, GUARD_RENAME);\n  add_link (p, R_DST_DIR",
+     "  add_link (p, R_DST_DIR"),
+    ("file rename clears the guard before the whiteout is synced", "txn_plan.c",
+     "  add_commit (p);\n  add_dir_name (p, ST_SYNC, R_SRC_DIR, N_NONE, SV_NEW);\n"
+     "  add (p, ST_GUARD_CLEAR, SV_NEW);\n  return 0;\n}\n\nstatic error_t\nplan_rename_dir",
+     "  add_commit (p);\n"
+     "  add (p, ST_GUARD_CLEAR, SV_NEW);\n  return 0;\n}\n\nstatic error_t\nplan_rename_dir"),
+    ("a failed step after a replacing link is not tried again", "txn_exec.c",
+     "      if (err && i <= p->commit && p->irreversible < i)",
+     "      if (0)"),
+    ("recovery does not finish the rename of a file", "txn_exec.c",
+     "      if (g[0].kind == PR_NONDIR && g[1].kind == PR_NONDIR\n",
+     "      if (0 && g[0].kind == PR_NONDIR && g[1].kind == PR_NONDIR\n"),
+    ("recovery does not finish the rename of a directory", "txn_exec.c",
+     "      else if (g[0].kind == PR_DIR && g[1].kind == PR_ABSENT\n",
+     "      else if (0 && g[0].kind == PR_DIR && g[1].kind == PR_ABSENT\n"),
+    ("the undo leaves a link it made into a free slot", "txn_exec.c",
+     "      else if (s->op == ST_LINK)\n\terr = layer_unlink (m, ref_obj (env, a, s->dir),\n\t\t\t    ref_name (a, s->name));\n",
+     ""),
     ("file rename over a lower name uses one rename", "txn_plan.c",
      "  if (!src->lower_positive)\n    {\n      add_rename (p, R_SRC_DIR",
      "  if (true)\n    {\n      add_rename (p, R_SRC_DIR"),
@@ -81,8 +102,9 @@ MUTANTS = [
      "  return dir_exists && slot == US_ABSENT ? GA_LINK_WHITEOUT : GA_NOTHING;",
      "  (void) dir_exists, (void) slot;\n  return GA_NOTHING;"),
     ("recovery removes the guard before the whiteout is synced", "txn_exec.c",
-     "\t  if (!err)\n\t    err = layer_sync (&dir.o, true);\n\t}\n      layer_put (&dir.o);",
-     "\t}\n      layer_put (&dir.o);"),
+     "\terr = link_whiteout (m, env, &g[i].dir, slots[i].name, LINK_EXCL);\n"
+     "\tif (!err)\n\t  err = layer_sync (&g[i].dir.o, true);\n",
+     "\terr = link_whiteout (m, env, &g[i].dir, slots[i].name, LINK_EXCL);\n"),
     ("the executor does not undo a failed window", "txn_exec.c",
      "  if (undo (m, env, p, first, i, a))\n    env->failed = true;",
      "  if (0)\n    env->failed = true;"),
