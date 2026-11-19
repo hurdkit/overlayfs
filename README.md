@@ -219,13 +219,14 @@ overlay reaches the upper file, and is enough to keep the data of a file
 that was copied up.
 
 There is one exception after a power loss, and the overlay has it from the
-upper filesystem. A rename from one directory to another, of a file or a
-directory that exists in no lower layer under its old name, is one rename
-in the upper filesystem. A filesystem that writes each directory on its
+upper filesystem. A rename from one directory to another is one rename in
+the upper filesystem for every directory, and for a file whose old name
+exists in no lower layer. A filesystem that writes each directory on its
 own, as ext2fs does, can keep the new name and the old one, or lose both:
 then the file or the directory is gone, as it would be on that filesystem
-without an overlay. Sync the two directories, or the filesystem, after a
-rename you cannot afford to lose. A rename inside one directory, and the
+without an overlay. If the rename replaced an empty directory, that one
+can be gone as well, so that neither name shows anything. Sync the two
+directories, or the filesystem, after a rename you cannot afford to lose. A rename inside one directory, and the
 rename of a file whose old name exists in a lower layer, do not have this
 state.
 
