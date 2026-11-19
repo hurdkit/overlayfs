@@ -194,7 +194,7 @@ netfs_attempt_statfs (struct iouser *cred, struct node *np,
     return err;
   st->f_type = FSTYPE_MISC;
   st->f_fsid = getpid ();
-  st->f_namelen = OVL_NAME_MAX;
+  st->f_namelen = ovl_config.namelen;
   if (copyup_writable ())
     st->f_flag |= ST_RDONLY;
   return 0;

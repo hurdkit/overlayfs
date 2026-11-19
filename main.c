@@ -34,6 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/random.h>
+#include <sys/statfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -295,6 +296,15 @@ main (int argc, char **argv)
       if (err)
 	error (1, err, "--lowerdir %s", lower_paths[i]);
       layers[nlayers++] = dirs[ndirs++].obj;
+    }
+
+  ovl_config.namelen = OVL_NAME_MAX;
+  for (unsigned i = 0; i < nlayers; i++)
+    {
+      struct statfs sfs;
+      if (layer_statfs (&layers[i], &sfs) == 0
+	  && sfs.f_namelen > ovl_config.namelen)
+	ovl_config.namelen = sfs.f_namelen;
     }
 
   for (unsigned i = 0; i < ndirs; i++)

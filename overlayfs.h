@@ -240,6 +240,8 @@ struct ovl_config
   bool have_upper;            /* layer 0 exists */
   bool writable;              /* an upper that passed the self-test */
   unsigned ino_shift;         /* bits used for the layer tag, see ino.h */
+  unsigned namelen;           /* statfs f_namelen: the largest of the
+				 layers', as Linux reports it */
 };
 extern struct ovl_config ovl_config;
 

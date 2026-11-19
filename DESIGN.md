@@ -1,17 +1,15 @@
 # overlayfs for the Hurd: design
 
 This is the design the translator was built from, kept true to the code.
-Stage 1, the read-only merged view, is implemented and was run in a Hurd
-guest. Stage 2, writes, is design only: its headers are in `stage2/` and
-nothing in sections "E. Crash ordering", the mutation examples, or the
-stage 2 rows of the tables has run. The section
+Both stages are implemented and were run in a Hurd guest: stage 1, the
+read-only merged view, and stage 2, writes. The section
 [Implementation reconciliation](#implementation-reconciliation) lists every
 place where the code differs from the first sketch, and
 [libnetfs defaults](#libnetfs-defaults) what each library default does here.
 
-Headers: `overlayfs.h` (module map, lock order), `layer.h`, `merge.h`,
-`ino.h`, `node.h`, `open.h`, and for stage 2 `stage2/txn.h`,
-`stage2/copyup.h`, `stage2/layer-changing.h`, `stage2/node-mut.h`. Paths
+Headers: `overlayfs.h` (module map, lock order, what each libnetfs callback
+holds), `layer.h`, `merge.h`, `ino.h`, `node.h`, `open.h`, `txn.h` (slots,
+plans, the executor, recovery) and `copyup.h`. Paths
 written `hurd/…` and `glibc/…` are in the Hurd and glibc source trees.
 "Contracts", "caps" and "research" are three reports made before the design:
 what libnetfs and glibc demand of a proxying translator, what the guest's
@@ -60,10 +58,10 @@ settrans -g /mnt/rw       # nothing to flush except what upper has not synced
 ```
 
 At mount the translator prints one line per refusal and exits non-zero:
-upper and work on different filesystems, one layer inside another, and in
-stage 2 a work directory already locked by another overlay. In stage 2, if
-the upper filesystem fails the self-test it mounts read-only and says which
-primitive failed.
+upper and work on different filesystems, one layer inside another, an
+upper or work directory already locked by another overlay, and a work
+directory whose guard record cannot be resolved. If the upper filesystem
+fails the self-test it mounts read-only and says which primitive failed.
 
 The three call sites that the types were derived from. They are the whole
 vocabulary an implementer needs.
@@ -88,31 +86,25 @@ node_unlock (dnp);
 if (!err) node_lock (np);
 ```
 
-A mutation (`mutate.c`, stage 2). Every mutator has this shape:
+A mutation (`mutate.c`). Every mutator has this shape; `one_slot` is the
+body of create, link, unlink, mkdir and rmdir:
 
 ```c
-error_t
-netfs_attempt_unlink (struct iouser *user, struct node *dir, const char *name)
-{
-  error_t err = perm_dirmod (user, dir, name);           /* overlay's view */
-  if (err) return err;
-  struct mut *m = mut_enter (dir);                       /* drops dir's lock */
-  struct slot s; struct plan p; bool committed = false;
-  err = slot_open (m, dir, name, &s);
-  if (!err) err = s.visible == V_NEGATIVE ? ENOENT : s.visible_is_dir ? EISDIR : 0;
-  if (!err) err = plan_unlink (&s, &p);                  /* pure */
-  if (!err)
-    {
-      struct node *held[] = { s.child, dir };
-      mut_lock_nodes (m, held, 2);                       /* deeper first */
-      err = txn_run (m, &p, &s, NULL, NULL, &committed);
-      if (committed && s.child) node_detach (m, s.child);
-      mut_unlock_nodes (m, held, 2);
-    }
-  slot_close (&s);
-  mut_exit (m, dir);                                     /* dir locked again */
-  return err;
-}
+m = mut_enter (NULL);                                  /* libnetfs's lock on dir was dropped */
+err = mslot_open (m, dir, name, &ms);                  /* probe the layers, find the child node */
+if (!err) err = plan_unlink (&ms.s, &plan);            /* pure; ENOENT, EISDIR, ... */
+if (!err) err = dir_modify (user, dir, &ms.s.st, ...); /* the caller against the overlay's view */
+if (!err) err = copyup_ensure_dir (m, dir);
+if (!err)
+  {
+    struct node *held[] = { dir, ms.child };
+    mut_lock_nodes (m, held, 2);
+    err = txn_run (m, &ovl_env, &plan, 0, plan.nsteps, &args, &committed);
+    if (committed) child_gone (m, &ms);                /* memory follows the disk */
+    mut_unlock_nodes (m, held, 2);
+  }
+mslot_close (&ms);
+mut_exit (m, NULL);
 ```
 
 A metadata call on a file that may still be in a lower layer (`io.c`):
@@ -121,10 +113,11 @@ A metadata call on a file that may still be in a lower layer (`io.c`):
 error_t
 netfs_attempt_chmod (struct iouser *cred, struct node *np, mode_t mode)
 {
-  error_t err = node_refresh_stat (np);
-  if (!err) err = fshelp_isowner (&np->nn_stat, cred);
-  if (!err) err = copyup_ensure (np, COPYUP_DATA);       /* idempotent */
-  if (!err) err = layer_chmod (node_upper (np), mode);
+  node_lock_adopt ();                                    /* libnetfs locked np */
+  err = own_and_copy_up (cred, np, &up);                 /* fresh stat, owner, copyup_ensure */
+  if (!err) { node_changed (np); err = layer_chmod (up, mode); }
+  if (!err) err = node_refresh_stat (np);
+  node_lock_disown ();
   return err;
 }
 ```
@@ -140,12 +133,13 @@ netfs_attempt_chmod (struct iouser *cred, struct node *np, mode_t mode)
 2. `struct netnode` (`node.h`). A five-state machine plus a `detached` flag,
    found by one of two keys. It holds layer references that never change
    after creation, except that the upper reference is set once at copy-up.
-3. `struct slot` (`txn.h`). Everything known about one name in one
+3. `struct slot` (`txn.h`). Everything the layers say about one name in one
    directory: what the upper slot holds, whether a lower layer has the name,
-   what the overlay shows, and the live node if there is one. Every mutator
-   starts by opening one or two slots.
-4. `struct plan` (`txn.h`). A mutation as an array of at most ten primitive
-   steps, each labelled with the view a crash after it leaves.
+   what the overlay shows, and the layer objects of what it shows. It holds
+   no node, so the host test can build one. `mutate.c` wraps it with the
+   live child node. Every mutator starts by opening one or two slots.
+4. `struct plan` (`txn.h`). A mutation as an array of at most fourteen
+   primitive steps, each labelled with the view a crash after it leaves.
 
 **Flow.** A read path is shell, then `node.c`, then `layer_hurd.c`. A write
 path is shell, then a pure planner, then the executor, then `layer_hurd.c`.
@@ -161,7 +155,8 @@ No path crosses more than three files.
   node locks.* The lock table has five rows. The rule is carried by a type:
   every name-changing function in `layer.h` takes a `struct mut *`, which
   only `mut_enter` makes, and `mut_enter` takes the node lock the caller
-  holds and drops it.
+  holds and drops it. The holder never waits for one node lock while it
+  holds another (`mut_lock_nodes`).
 - *Mutations are data.* Planners are pure functions from a slot to a step
   list. The crash analysis below is a reading of those lists, and a host
   test replays every prefix of every plan against an in-memory layer, then
@@ -179,7 +174,8 @@ No path crosses more than three files.
   and "replace an upper file by a whiteout" are each one atomic RPC.
 - *One narrow waist.* `layer.h` has no Mach type in it. `layer_hurd.c` is the
   only file that sends an RPC to a layer and it checks every reply. In stage
-  2 `layer_model.c` implements the same header in memory for host tests.
+  2 `tests/layer_model.c` implements the same header in memory for the
+  host crash matrix.
 
 **Invariants encoded in types.** `struct upper_obj` wraps `struct layer_obj`;
 every function that changes an object takes it, so writing to a lower layer
@@ -199,8 +195,8 @@ xattr whiteout. No crossing of active translators inside layers. No handling of 
 
 **Interface depth.** The shell sees about a dozen functions:
 `layer_probe`, `merge_feed`, `node_get`, `node_io`, `copyup_ensure`,
-`mut_enter/exit`, `slot_open`, one `plan_*` per operation, `txn_run`, and
-four node transitions. Behind them sit the retry and reauthentication
+`mut_enter/exit`, `slot_probe`, one `plan_*` per operation, `txn_run`, and
+five node transitions. Behind them sit the retry and reauthentication
 protocol, hostile-reply checks, the cache revival race, inode numbering, the
 copy-up phases, guard handling, and crash ordering. A mutator cannot order
 its own RPCs wrongly, because it does not issue any.
@@ -222,9 +218,12 @@ A node has one of two keys (`node.h`, top comment).
   cannot be renamed (`EXDEV`), and a file is copied up before it is renamed. Each name of a hard-linked lower file is its own node, as on
   Linux (research H3).
 
-A node moves from `KEY_LOWER` to `KEY_UPPER` at copy-up, under the parent
-directory's lock, which is the lock lookups hold while they probe and insert.
-So no lookup can see the new upper object before the node is rekeyed.
+A node moves from `KEY_LOWER` to `KEY_UPPER` at copy-up, under `mut_lock`,
+its own lock and the parent directory's lock, which is the lock lookups hold
+while they probe and insert. The parent's lock is held from the link to the
+rekey, so no lookup can see the new upper object before the node is rekeyed.
+A file created through the overlay gets its node the same way, before the
+directory is unlocked.
 
 A dropped node is found again by repeating the lookup. Nodes hold nothing
 that the layers do not, with one exception, the inode number of a copied-up
@@ -243,12 +242,15 @@ lower `k`, the top tag value for interned numbers; `S` is the bit count for
 `nn_stat.st_ino`, `hurd/libnetfs/io-identity.c:48`) and readdir, so the three
 agree and readdir creates no nodes.
 
-Copy-up would change the topmost object, so the **origin map** records
-`upper real_ino -> previous ino` and `ino_of` consults it for tag 0.
+Copy-up would change the topmost object, so the **origin map** (`ino.c`)
+records `upper real_ino -> previous ino` with the upper object's generation,
+and `ino_of` consults it for tag 0. An entry goes when the upper object is
+removed through the overlay, or when its number is seen with another
+generation (the object was replaced behind the overlay's back).
 
 | Structure | Cost | Grows with |
 |---|---|---|
-| origin map | 24 bytes per entry | objects copied up in this mount and still present |
+| origin map | 32 bytes per entry | objects copied up in this mount and still present |
 | intern table | 16 bytes per entry, capped at 2^20, then `EOVERFLOW` | objects whose layer inode number needs more than `64 - S` bits. None on ext2fs, squashfs, tmpfs (caps section 5) |
 | nodes | about 300 bytes plus one port per layer spanned | open objects, objects being walked, plus a ring of at most 256 retained directories |
 | listing a directory | nothing kept after the open closes | |
@@ -263,8 +265,7 @@ different files one `(st_dev, st_ino)`, and archivers store the second as a
 hard link to the first, which loses its data in the archive. For every other
 object the number is stable while mounted, as decided. It is not stable
 across a remount for copied-up objects, because the origin cannot be stored
-(caps section 2). That is a listed difference from Linux. Stage 1 never
-copies up, so it has no origin map yet; `ino_of` gains the lookup in stage 2.
+(caps section 2). That is a listed difference from Linux.
 
 ### B. Node state machine
 
@@ -280,15 +281,18 @@ Plus `detached` in any state: the node has no name left and is in no index.
 
 | from | to | by | held across it |
 |---|---|---|---|
-| `F_LOWER` | `F_UPPER` | copy-up | `cu_busy` during the data copy with no lock; then `mut_lock`, node, parent directory from the link to the rekey |
+| `F_LOWER` | `F_UPPER` | copy-up (`node_adopt_upper`) | `cu_busy` during the data copy with no lock; then `mut_lock`, node, parent directory from the link to the rekey |
 | `D_LOWER` | `D_MERGED` | directory copy-up | `mut_lock`, node, parent |
 | any | + `detached` | unlink, rmdir, rename over it | `mut_lock`, node, the directory of the slot |
-| `F_UPPER` detached | `F_UPPER` | `dir_link` of a `dir_mkfile` node | `mut_lock`, node, directory |
+| `F_UPPER` detached and `fresh` | `F_UPPER` | `dir_link` of a `dir_mkfile` node, or a create (`node_attach`) | `mut_lock`, node, directory |
 | `F_LOWER` detached | `F_UPPER` detached | copy-up of an unlinked open file; the copy stays unnamed | `mut_lock`, node |
 | `D_UPPER` | `D_UPPER` | rename: parent and name change | `mut_lock`, node, both parents |
 
 There is no way back to a lower state, no `D_MERGED` to `D_UPPER` on a live
-node, and no rename of `D_LOWER` or `D_MERGED`.
+node, and no rename of `D_LOWER` or `D_MERGED`. A file that lost its last
+name cannot get a new one (`ENOENT`, as Linux); only a `dir_mkfile` node,
+which never had one, can. A file whose upper inode has another name left is
+not detached by an unlink of one name.
 
 Whiteout and opaque are not node states. They are states of a slot, the pair
 (upper directory, name):
@@ -309,27 +313,41 @@ Whiteout and opaque are not node states. They are states of a slot, the pair
 | # | Lock | Protects | May be held when taking it | Rules |
 |---|---|---|---|---|
 | 1 | `mut_lock` (global) | names in upper and work, node state transitions, node parent and name, the guard | nothing | Taken only through `mut_enter`, which drops the caller's node lock first |
-| 2 | node locks (`np->lock`) | `nn_stat`, the lazy io ports, layer state as I/O sees it; for a directory, what its names resolve to | `mut_lock` | Without `mut_lock`: at most one, and never wait for another node lock. With `mut_lock`: several, deeper first, then by address |
+| 2 | node locks (`np->lock`) | `nn_stat`, the lazy io ports, layer state as I/O sees it, `detached`; for a directory, what its names resolve to | `mut_lock` | Without `mut_lock`: at most one, and never wait for another node lock. With `mut_lock`: several, a node before its ancestors, and never waiting for one while holding another |
 | 3 | `cu_lock` | copy-up busy flags, condition variable | 1, 2 | Leaf. A waiter holds nothing else |
 | 4 | `cache_lock` | both indexes, origin map, intern table, retain ring | 1, 2 | Leaf. No RPC inside |
 | 5 | `open_lock` | per-open side table | 1, 2 | Leaf |
 
-Deeper-first is forced by libnetfs: `netfs_release_peropen` locks the node
-and then its shadow root, an ancestor
-(`hurd/libnetfs/release-peropen.c:37-44`).
+Each open also has a mutex (`open.h`) for its readdir snapshot and its
+`io_map` port. It is taken with no node lock held, and a node lock may be
+taken inside it.
+
+Node-before-ancestor is libnetfs's own order: `netfs_release_peropen` locks
+the node and then its shadow root, an ancestor
+(`hurd/libnetfs/release-peropen.c:37-44`). `mut_lock_nodes` orders up to four
+nodes the same way, by walking parent pointers, which `mut_lock` keeps
+still: files first, then directories by the length of their parent chain,
+then by address. No depth is stored, because a rename would make it wrong.
+A shadow root that a rename moved out from above its node would break any
+fixed order, so the holder also never waits while it holds a node lock: if
+a lock is taken it lets go of all, waits for that one, and starts again.
+`overlayfs.h` lists, for every libnetfs callback, what is locked on entry
+and what the overlay takes.
 
 - **Lookup** uses the procfs pattern (contracts section 2): probe and
   `node_get` under the directory's lock, unlock it, then lock the child.
-  A reference is never dropped with a node lock held, because the last drop
-  locks the node dropped; that is why `node_retain` and the release of a
-  stale node run between the unlock and the lock.
+  The overlay's own code never drops a reference with a node lock held,
+  because the last drop locks the node dropped; that is why `node_retain`
+  and the release of a stale node run between the unlock and the lock, and
+  why transitions hand the references they replace to `mut_exit`.
 - **`..`**: read `parent` under the child's lock, take a reference, unlock,
   lock the parent. The parent pointer is a node field, so no layer is asked
   and no second lock is needed. At the root, libnetfs's own rule is kept
   (`hurd/libnetfs/dir-lookup.c:122-173`).
 - **Copy-up of `a/b/c`**: `copyup_ensure_dir` runs under `mut_lock`, reads
   the parent chain (stable under `mut_lock`), and copies top-down. Each
-  directory locks itself and then its parent. It is a loop, not a recursion.
+  directory is locked together with its parent. It is a loop, not a
+  recursion.
 - **Rename** needs no separate lock; `mut_lock` is the rename lock. The
   "into its own subtree" test walks the target's parent chain.
 - **Hostile layers.** A lower directory reached twice (a hard-linked or
@@ -361,151 +379,216 @@ and then its shadow root, an ancestor
 - **`io_map` filter.** The override reopens the real object with exactly the
   open's `O_READ`/`O_WRITE` bits and forwards `io_map` on that port, so the
   layer hands out no more than the client may have (contracts finding 3).
+  The write object goes only to an open with `O_WRITE`, and such an open
+  has copied the file up.
   The port is cached per open with the node's `gen`; after a copy-up the next
   `io_map` reopens on the upper file. An older mapping stays on the lower
   file, as on Linux (F3).
 - **Readdir snapshot.** Per open, built on the first request and rebuilt on
-  each later request for entry 0 (Linux D5). A reply holds at most 1 MiB of
+  each later request for entry 0 (Linux D5). It is built with no node lock
+  held, from referenced copies of the layer handles, so a slow layer blocks
+  only that call. rmdir and rename use the same builder for "is it empty". A reply holds at most 1 MiB of
   records; the client continues from the entry number it reached. Every directory goes
   through it, merged or not, so a hand-placed whiteout is hidden from both
   lookup and listing. Linux lists it in some unmerged directories (research
   D9); this is stricter. Snapshot memory is charged to one 256 MiB budget.
+- **`O_TRUNC`.** `netfs_check_open_permissions` is the only callback that
+  sees the client's open flags, so it copies a regular file up (with no
+  data for `O_TRUNC`) and truncates one that is in upper already. glibc then
+  sends `file_set_size (0)` on a port that may lack `O_WRITE`. The open that
+  libnetfs makes next on the same thread gets a one-time grant for that
+  call (`open_grant_truncate`); any other `file_set_size` on a port without
+  `O_WRITE` is `EINVAL`.
 - Per-open state is in a side table keyed by the peropen pointer, because
   `struct peropen` has no user field (`hurd/libnetfs/netfs.h:50-68`). It is
   created on first use and freed by `netfs_peropen_destroy_hook`.
 
 ### E. Crash ordering
 
-Crash models are in `txn.h`: M1, the translator dies between RPCs and upper
-holds a prefix; M2, the machine dies and unsynced steps may be missing in any
-combination. "Safe" below means: the merged view after the crash and the
-next mount is the old view or the new view, or a named third state in which
-every byte of user data is still reachable. `U_D` is the upper directory of
-the parent `D`, `N` the name, `WH` the shared whiteout inode.
+The plans below are the step lists `txn_plan.c` builds. `tests/crash.c`
+replays each of them against an in-memory layer for every state of the
+slots, stops before every layer mutation, and checks the merged view after
+the next mount. The crash models are in `txn.h`: M1, the translator dies
+between two RPCs and upper holds a prefix of the plan; M2, the machine dies,
+and a name change survives only if every directory it touched was synced
+afterwards, a file's data and attributes only if the file was. One rename
+is taken as whole or missing, never half, because the overlay cannot be
+more durable than its upper filesystem's own rename.
 
-**1. Copy-up of a file.** The parent chain is in upper already (operation 2).
+"Safe" means: the merged view after the crash and the next mount is the old
+view, the new view, or a third state the plan names, in which every byte of
+user data is still reachable and no deleted lower name is visible. `U_D` is
+the upper directory of the parent `D`, `N` the name, `WH` the shared
+whiteout inode, `S` the staging directory `workdir/work`.
 
-1. `dir_mkfile` an unnamed file. Crash: no name exists; libdiskfs has the
-   inode on its orphan list (`hurd/libdiskfs/dir-link.c:113-116`). Old view.
-2. Copy the data, skipping zero blocks. Crash: as 1.
-3. Set owner, mode, times, author, type record. Crash: as 1.
-4. `file_sync` the copy. Crash: as 1.
-5. `dir_link (U_D, N, excl)`. **Commit.** Crash after: upper has a complete,
-   synced copy with the right attributes. Same content, so the view is
-   unchanged either way. `EEXIST` means upper changed underneath: `ESTALE`,
-   lower intact.
-6. `file_sync (U_D)`. Crash before it under M2: the link may be lost and the
-   lower file shows again. Nothing was written to the copy yet, because the
-   open that asked for copy-up has not returned. This step is why a later
-   `fsync` of the file is enough to keep the user's writes.
-7. Restore `U_D`'s mtime (Linux C17). Crash before: directory mtime is the
-   copy time. Cosmetic.
+Two rules shaped every list, and the matrix found both:
 
-A cancelled copy drops the unnamed file. There is never a partial file under
-a name.
+- A sync stands between a step whose loss would lose data or bring a
+  deleted name back, and the step that relies on it.
+- A guard is removed only after every directory the window touched was
+  synced, the staging directory and a rename's source included.
+
+**1. Copy-up of a file.** The parent chain is in upper already (plan 2).
+Steps 1 to 4 run with no lock held.
+
+1. `dir_mkfile`: an unnamed file. Crash: no name exists. Old view.
+2. Copy the data, skipping blocks of zeros; only the bytes a truncation
+   keeps. Old view.
+3. Set the type record, owner, mode, author, times. Old view.
+4. `file_sync` the copy. Old view.
+5. `dir_link (U_D, N, excl)`. **Commit.** The copy is complete and synced,
+   so the view is the same with or without it. `EEXIST` means upper was
+   changed underneath: `ESTALE`, lower intact.
+6. `file_sync (U_D)`. Before it, M2 may lose the link and show the lower
+   file again; nothing was written to the copy yet, because the open that
+   asked for it has not returned. After it, an `fsync` of the file is
+   enough to keep the user's writes.
+7. Put `U_D`'s times back (Linux C17). Cosmetic.
+
+Worst M2 state: the old view. A failed or cancelled copy drops the unnamed
+file; there is never a partial file under a name. A file that was unlinked
+while open gets steps 1 to 4 only and stays unnamed.
 
 **2. Copy-up of a directory chain** `a/b/c`, top-down, each directory:
 
-1. `mkdir work/#k` with mode 0. Crash: an empty directory in work, wiped at
-   mount. Old view.
-2. Set the lower directory's owner, mode, times, author. Crash: as 1.
-3. `dir_rename (work/#k -> U_parent/name, excl)`. **Commit.** Crash after: an
-   empty upper directory with the lower one's attributes, which merges to the
-   same view.
-4. Restore the parent's mtime. Cosmetic.
+1. `mkdir S/#k`, mode 0. Left in `S` by a crash and wiped at mount.
+2. Set the lower directory's record, owner, mode, author, times.
+3. `file_sync (S/#k)`: the attributes are on disk before the name.
+4. `dir_rename (S/#k -> U_parent/name, excl)`. **Commit.** An empty upper
+   directory with the lower one's attributes merges to the same view.
+5. Set the directory's times again: moving it changed them.
+6. `file_sync (U_parent)`, then put `U_parent`'s times back.
 
-A crash between two directories leaves a shorter chain of such directories.
-Re-running finds them and continues.
+Worst M2 state: the old view. A crash between two directories leaves a
+shorter chain; the next copy-up continues.
 
-**3. Unlink of a lower name.**
+**3. Unlink.**
 
-1. `dir_link (U_D, N, WH, excl)`. **Commit**, and the only step. Before: old
-   view. After: new view.
+- Upper file, nothing below: `dir_unlink (U_D, N)`.
+- Lower file only: `dir_link (U_D, N, WH, excl)`.
+- Upper file over a lower name: `dir_link (U_D, N, WH, replace)`. The
+  file and the whiteout swap in one directory rewrite.
 
-**4. Unlink of an upper name that covers a lower one.**
+One step, the commit. Worst M2 state: the old view (the unlink is lost).
 
-1. `dir_link (U_D, N, WH, replace)`. **Commit**, and the only step. The upper
-   file and the whiteout swap in one directory rewrite. The file's data goes,
-   which is what unlink means.
+**4. rmdir.** The merged listing was checked empty under `mut_lock`.
 
-If no lower layer has the name, the plan is one `dir_unlink`.
+- Lower directory only: `dir_link (U_D, N, WH, excl)`.
+- Upper directory with no entry and nothing below: `dir_rmdir`.
+- Upper directory that holds only whiteouts or the marker, nothing below:
+  `dir_rename (U_D/N -> S/#k)`, the commit, then purge `S/#k`.
+- Upper directory over a lower name (a merged directory, or an opaque one):
 
-**5. rmdir of a merged directory.** The merged view was checked empty under
-`mut_lock`, so the upper directory holds only whiteouts and perhaps the
-marker.
+  1. Publish the guard `{(path of D, N)}` (written, synced, linked, `work`
+     synced). Old view.
+  2. `dir_rename (U_D/N -> S/#k, excl)`. **Window**: the slot is absent.
+     Recovery links a whiteout: new view.
+  3. `dir_link (U_D, N, WH, excl)`. **Commit.**
+  4. `file_sync (U_D)`, `file_sync (S)`.
+  5. Remove the guard.
+  6. Purge `S/#k`: delete its whiteouts and marker, then `rmdir`.
 
-1. Publish the guard `{(path of D, N)}`. Crash: recovery finds a directory in
-   the slot, does nothing, removes the guard. Old view.
-2. `dir_rename (U_D/N -> work/#k)`. **Window.** Crash: the slot is absent and
-   guarded, so recovery links a whiteout. New view. If the guard is lost too
-   (M2 only), the lower directory and the lower names its whiteouts hid show
-   again. Nothing is lost; deleted names return. This is the documented
-   worst case of the design.
-3. `dir_link (U_D, N, WH, excl)`. **Commit.** New view.
-4. Remove the guard. Crash before: recovery finds a whiteout, does nothing.
-5. Purge `work/#k`: delete its whiteouts and marker, then `rmdir`. Crash:
-   left in work, wiped at mount.
+  Moving the directory out whole matters: deleting its whiteouts in place
+  would bring lower names back one at a time.
 
-Moving the directory out before emptying it matters: deleting its whiteouts
-in place would bring lower names back one at a time.
+Worst M2 state: the old view or the new view. The guard is on disk before
+the window opens and is removed only when the window is closed on disk.
 
-**6. mkdir over a whiteout.**
+**5. Create a non-directory** (also `dir_link` of a `dir_mkfile` node, and
+a hard link, which skip steps 1 and 2).
 
-1. `mkdir work/#k`. Old view.
-2. Set the caller's uid, the gid by libdiskfs's rule
-   (`hurd/libdiskfs/node-create.c:65-116`), the mode. Old view.
-3. Link the opaque marker inside `work/#k`. Old view. The directory is
-   opaque before it has a name in upper.
-4. Publish the guard `{(path of D, N)}`. Old view.
-5. `dir_unlink (U_D, N)`, the whiteout. **Window.** Crash: recovery links a
-   whiteout back. Old view; `work/#k` is wiped.
-6. `dir_rename (work/#k -> U_D/N, excl)`. **Commit.** New view: an empty
-   opaque directory, so the old lower directory stays hidden.
-7. Remove the guard.
+1. `dir_mkfile` in `S`. Old view.
+2. Set the caller's ids, the mode, the author. Old view.
+3. `dir_link (U_D, N)`: `excl` into a free slot, `replace` over a whiteout
+   or over the file being replaced. **Commit.**
 
-**7. Rename of a file that exists below** (`D1/a` to `D2/b`). The file is
-copied up first by operation 1, outside `mut_lock`; then:
+Worst M2 state: the old view, or the new file with attributes the crash
+left undefined (nothing was in it yet).
 
-1. `dir_link (U_D2, b, the upper file, replace or excl)`. Crash after: `a`
-   and `b` both name the one upper inode. This is the named third state. All
-   data is reachable under both names, and `a` shows the current data, not
-   the stale lower file.
-2. `dir_link (U_D1, a, WH, replace)`. New view.
+**6. mkdir.** In a free slot: `mkdir S/#k`, attributes,
+`dir_rename (S/#k -> U_D/N, excl)`. Over a whiteout:
 
-No guard and no window: both steps are atomic and neither exposes the lower
-`a`. A file with no lower name uses one `dir_rename`.
+1. `mkdir S/#k`; attributes.
+2. Link the opaque marker inside `S/#k`; `file_sync (S/#k)`. The directory
+   is opaque on disk before it has a name in upper.
+3. Publish the guard `{(path of D, N)}`.
+4. `dir_unlink (U_D, N)`, the whiteout. **Window.** Recovery links a
+   whiteout back: old view.
+5. `dir_rename (S/#k -> U_D/N, excl)`. **Commit.** An empty opaque
+   directory: what the whiteout hid stays hidden.
+6. `file_sync (U_D)`, `file_sync (S)`; remove the guard.
 
-**8. Create over a whiteout.**
+Worst M2 state: the old view or the new view.
 
-1. `dir_mkfile` in `U_D`. Old view.
-2. Set the caller's ids, the mode, and the type record for a symlink, device,
-   fifo or socket. Old view.
-3. `dir_link (U_D, N, replace)`. **Commit.** The whiteout and the new file
-   swap in one step.
+**7. Rename of a non-directory** (`D1/a` to `D2/b`). The file is copied up
+first by plan 1, outside `mut_lock`.
 
-**Directory rename** (source must be `D_UPPER`, else `EXDEV`) uses the same
-pieces: the marker is linked into the source first when the target name
-exists below (Linux M6), a guard covers the target slot when a whiteout or a
-non-empty upper directory must be removed first, and a guard covers the
-source slot when it needs a whiteout afterwards. A crash inside the target
-window leaves the target removed and the source in place. The target was an
-empty directory, so nothing is lost.
+- Nothing below the source name: one `dir_rename`, `excl` when the target
+  slot is free.
+- The source name exists below:
+
+  1. `dir_link (U_D2, b, the file)`, `excl` or `replace`. **Commit.** `a`
+     and `b` both name the one upper inode: the named third state. All data
+     is reachable under both names, and `a` shows the current data.
+  2. `file_sync (U_D2)`. Without it M2 could keep step 3 and lose step 1:
+     a whiteout at `a` and no name for the file.
+  3. `dir_link (U_D1, a, WH, replace)`. New view.
+
+  No guard and no window: both links are atomic and neither exposes the
+  lower `a`. A failure of step 3 returns its error with both names in place.
+
+Worst M2 state: both names.
+
+**8. Rename of a directory.** The source must be upper-only or opaque
+(`EXDEV` otherwise). In order, each step only if it applies:
+
+1. Link the marker into the source and sync it, when the target's parent
+   is merged or the target name exists below (Linux M6).
+2. Publish the guard: the source slot if the source name exists below (it
+   will need a whiteout), the target slot if it must be emptied over a
+   lower name.
+3. Empty the target slot: `dir_unlink` a whiteout, or
+   `dir_rename (U_D2/b -> S/#k)` an upper directory that holds whiteouts,
+   or that an undo may have to put back. **Window** if guarded; otherwise
+   the named third state "target removed, source in place".
+4. `dir_rename (U_D1/a -> U_D2/b)`.
+5. `dir_link (U_D1, a, WH, excl)` if the source name exists below. The
+   last of 4 and 5 is the **commit**.
+6. `file_sync` of both parents and, if step 3 moved a directory, of `S`;
+   remove the guard.
+7. Purge `S/#k`.
+
+Worst M2 state: old, new, or the target (an empty directory) removed with
+the source still in place.
+
+**After a failed step.** Before the commit the executor undoes its renames
+and whiteout unlinks, newest first, and removes the guard; the client gets
+the error and the old view. If an undo fails it leaves the guard for the
+next mount and refuses every write until then (`EROFS`). After the commit
+nothing is undone; the error is returned and the nodes follow the disk. A
+layer answer that means the slot is not what the planner saw (`EEXIST`,
+`ENOENT`, `ENOTDIR`, `EISDIR`, `ENOTEMPTY`) is `ESTALE`.
 
 **The work directory** holds `work/` (staging: directories being built,
 directories moved out, nothing else) and `guard`. At mount, in order
-(`txn_mount`): lock the work directory with a non-blocking exclusive
-`file_lock` held for the life of the mount; resolve the guard; wipe `work/`;
-run the self-test; create the shared whiteout and marker inodes. The wipe
-removes only whiteouts, markers and directories that become empty. A regular
-file in `work/` cannot be ours, so it is left and logged. Linux deletes
-everything there (research E10); this is stricter because a mistake there
-deletes user data.
+(`txn_mount`): lock the upper root and the work directory with a
+non-blocking exclusive `file_lock` held for the life of the mount; open or
+make `work/`; make and sync the shared whiteout; resolve the guard (for
+each listed slot whose directory exists and whose name is absent, link a
+whiteout and sync the directory; then unlink the guard); wipe `work/`; make
+and sync the marker. Then `txn_selftest` runs the primitives inside
+`work/`. The wipe removes only whiteouts, markers and directories that
+become empty. A regular file in `work/` cannot be ours, so it is left and
+logged. Linux deletes everything there (research E10); this is stricter
+because a mistake there deletes user data. Recovery is idempotent: the
+matrix interrupts it at each of its own mutations, under both crash models,
+and runs it again.
 
 ### F. Misbehaving layers
 
 | Case | Behaviour |
 |---|---|
-| A layer changed underneath | No name cache, so lookups show the current layers. A node keeps its ports. A cached node whose key now leads to another object is detached and replaced (question A). A cached directory keeps the list of layers it was made with, so a directory that appears in another layer later is not merged in until the node is dropped. In stage 2, a plan step that finds the slot different from what `slot_open` saw fails: `excl` steps with `EEXIST`, reported as `ESTALE` (Linux U4), and `LINK_REPLACE` is used only right after a probe showed a whiteout or a file there. Result: undefined view, no crash, no overwrite of a name the overlay did not just check. |
+| A layer changed underneath | No name cache, so lookups show the current layers. A node keeps its ports. A cached node whose key now leads to another object is detached and replaced (question A). A cached directory keeps the list of layers it was made with, so a directory that appears in another layer later is not merged in until the node is dropped. A plan step that finds the slot different from what `slot_probe` saw fails: `excl` steps with `EEXIST`, reported as `ESTALE` (Linux U4), and `LINK_REPLACE` is used only right after a probe showed a whiteout or a file there. Result: undefined view, no crash, no overwrite of a name the overlay did not just check. |
 | A layer RPC fails | `layer_hurd.c` turns every error that is not a Hurd errno into `EIO`. A dead layer therefore gives `EIO` and no hang (**measured**: the squashfs translator under a lower was killed during reads). In a lookup, `PR_ERROR` fails the lookup and never falls through to a deeper layer. In "does lower have the name", an error counts as yes, so a whiteout is made. In a plan, the executor stops; disk holds a crash prefix; memory is changed only if the commit step succeeded. |
 | A layer RPC blocks | No timeouts. It blocks under one node lock, or under `mut_lock` for a mutation, which then stalls every mutation. Reads and writes of other open files continue. The client's interrupt cancels the RPC. No leaf lock is ever held across an RPC. |
 | Whiteout in the lowest layer | Lookup is negative, readdir hides it. |
@@ -517,66 +600,79 @@ deletes user data.
 | A directory linked twice or into itself | See question C. |
 | A dirent with a bad length or a `/` in the name | `EIO` from `layer_readdir`. An entry with inode 0 is skipped, as glibc's `readdir` skips it. A directory of more than 2^24 records is `EIO`, so a layer that repeats itself forever ends. |
 | A symlink that claims more than 4096 bytes, an object with inode 0 or an unknown file type | `EIO` at `layer_hurd.c`. The symlink cap also bounds what libnetfs's lookup copies without a check. |
-| Two overlays on one work directory | The second fails at mount on the `file_lock` (Linux only warns, research E6). |
+| Two overlays on one upper or work directory | The second fails at mount on the `file_lock` of the upper root or of the work directory (Linux only warns, research E6). A translator that dies releases both locks. |
 
 ### G. Module map
 
 It is the top comment of `overlayfs.h`. **`layer_hurd.c` is the only module
 that issues RPCs to layers.** Pure modules: `merge.c`, `wire.c`, `ino.c`,
-and in stage 2 `txn_plan.c`. Shell: `node.c`, `lookup.c`, `readdir.c`,
-`io.c`, `main.c`, and in stage 2 `txn_exec.c`, `copyup.c`, `mutate.c`.
-`node.c` is the only writer of node layer state.
+`txn_plan.c`. `txn_exec.c` reaches a layer only through `layer.h` and knows
+no node, so it and `txn_plan.c` are built for the host too. Shell: `node.c`,
+`lookup.c`, `readdir.c`, `io.c`, `copyup.c`, `mutate.c`, `main.c`. `node.c`
+is the only writer of node layer state.
 
 ### H. Test seams
 
-1. **Host unit tests** of the pure modules (`make check`): the `merge_feed`
-   rule table, the `dirsnap` builder, `wire_dirent_next` under a seeded
-   fuzzer and the address sanitizer, `ino_pack` and the intern table; in
-   stage 2 also `recover_decide`.
-2. **Host crash matrix.** `txn_plan.c`, `txn_exec.c`, `merge.c` link against
-   `layer_model.c`. For every operation, every slot state it accepts, and
-   every prefix length: run the prefix, run recovery, compute the merged
-   view with `merge.c`, and assert it equals the old view, the new view, or
-   the named third state. Then run the whole plan twice. This runs in
-   milliseconds and needs no guest. The model is the weak part of this seam,
-   so the next seam exists.
-3. **Guest fault matrix.** `overlayfs.fault` is the same source with
+1. **Host unit tests** of the pure modules (`make check`, `tests/check.c`):
+   the `merge_feed` rule table, the `dirsnap` builder and its budget,
+   `wire_dirent_next` under a seeded fuzzer and the address sanitizer,
+   `ino_pack`, the intern table and the origin map.
+2. **Host crash matrix** (`make check`, `tests/crash.c`). `txn_plan.c`,
+   `txn_exec.c` and `merge.c` link against `tests/layer_model.c`, an
+   in-memory layer with the link and rename semantics measured in the guest
+   and with both crash models. For 12 operations and 48 states of each slot
+   (8 things upper can hold at the name, 6 things the two lowers can), 2,050
+   plans run. For each: the view before is taken with `merge.c`, and the
+   view after is worked out from the view alone, not from the plan. Then the
+   plan is stopped before every layer mutation: the translator dies and the
+   next mount must show the view the last finished step's label names
+   (14,434 cases); the recovery is interrupted too and run again (57,435);
+   the machine dies with every subset of the unsynced name changes missing
+   (34,674), and again inside the recovery (302,402); each mutation is made
+   to fail, alone and with all later ones (24,768). It takes about two
+   seconds. `tests/mutants.py` breaks the planners and the executor in 22
+   places, one at a time, and requires the matrix to fail each time.
+   The model is the weak part of this seam, so the next two exist.
+3. **Guest fault build.** `overlayfs-fault.static` is the same source with
    `-DOVL_FAULT`, which turns `layer_fault_gate` from an empty inline into a
-   counter. `OVERLAYFS_FAULT=exit:N` exits before the Nth changing RPC, and
-   `fail:N` makes it return an error. Stage 1 declares the gate and has no
-   changing RPC to put it in. The driver runs each operation with n = 1, 2, … until it completes,
-   remounts with `overlayfs.static`, and compares the tree to the before and
-   after listings with the oracle's `m` function. The gate is the only
-   difference between the binaries.
+   counter that starts when the mount is complete. `OVERLAYFS_FAULT=exit:N`
+   exits before the Nth layer mutation, and `fail:N` makes it return `EIO`;
+   both print `OVERLAYFS_FAULT fired`. Every function of `layer_hurd.c` that
+   changes a layer starts with the gate. `overlayfs.static` has no trace of
+   it (`strings` and `nm` find nothing).
 4. **Mount self-test.** The real binary checks the upper filesystem's
    primitives in `work/` at every mount, so a model assumption that is false
-   on some filesystem fails at mount and not in an rmdir.
+   on some filesystem fails at mount and not in an rmdir. The host test runs
+   the same self-test against the model.
 5. **Linux oracle.** One script of operations run on a Linux 7.0 overlay
    mount and on the translator, and the two logs compared, with the listed
-   differences. Stage 1 matched the read-only records (**measured**).
+   differences.
 6. **Lock assertions** in every build: the thread-local node-lock count
    described in `overlayfs.h` (`node_lock`, `node_lock_adopt`,
-   `node_lock_disown`, `node_rele`).
+   `node_lock_disown`, `node_rele`, `mut_lock_nodes`).
 7. **RPC counters.** `make overlayfs.stats` builds the same sources with
    counters of the RPCs sent to layers, printed at exit.
+8. **Two builds that are wrong on purpose**, to see the guest test fail:
+   `overlayfs-red-nocopyup.static` and `overlayfs-red-nowhiteout.static`.
 
 ## Stage split
 
-**Stage 1, read-only merge (done).** `main.c` (options, layer roots, overlap
+**Stage 1, read-only merge.** `main.c` (options, layer roots, overlap
 checks), all of `layer.h`'s reading group, `merge.c`, `wire.c`, `ino.c`,
 `node.c` with both keys in one index, `ino_of` and the retain ring,
 `lookup.c`, `readdir.c`, `io.c` reads with the `io_map`, `ifsock` and
-`file_set_size` overrides. `--upperdir` is accepted and is layer 0, read
-only. Every mutator returns `EROFS`. Whiteouts and markers are honoured in
-every layer. Nodes are born in all five states.
+`file_set_size` overrides. Without `--upperdir` every mutator returns
+`EROFS`. Whiteouts and markers are honoured in every layer. Nodes are born
+in all five states.
 
-**Stage 2, writes.** Adds `mut_lock`, `cu_lock`, the changing groups of
+**Stage 2, writes.** Added `mut_lock`, `cu_lock`, the changing groups of
 `layer.h`, `txn_plan.c`, `txn_exec.c`, `copyup.c`, `mutate.c`, `txn_mount`,
-and `layer_model.c` with the crash matrix. It adds transitions between
-states that stage 1 already has. `struct netnode`, both keys, `gen`,
-`detached`, `struct probe`, `struct merge`, `struct dirsnap` and
-`struct ovl_open` do not change. The one stage 1 behaviour that changes is
-that `node_io` may open `io_rw`.
+and `tests/layer_model.c` with the crash matrix. It added transitions
+between states that stage 1 already had. `struct probe`, `struct merge`,
+`struct dirsnap`, both keys and `gen` did not change. A review between the
+stages changed `struct netnode` (`stat_seq` in, `depth` out, `state`
+atomic) and three of its rules, before any write code was written; see the
+reconciliation table.
 
 ## Synthesis decision
 
@@ -594,8 +690,10 @@ other two:
   `netfs_S_ifsock_getsockaddr`.
 - The lock-rank assertion is in every build.
 - The fault hook is `OVERLAYFS_FAULT=fail:N` or `exit:N`.
-- Stage 2 syncs the guard record and the work directory before a window
-  step, to narrow the machine-crash case listed as the worst.
+- The guard record and the work directory are synced before a window
+  step, and the guard is removed only after every directory of the window
+  is synced. That closed the machine-crash case the sketch listed as its
+  worst (a lost guard bringing deleted names back).
 
 ## Tradeoffs accepted
 
@@ -619,14 +717,18 @@ other two:
 - We accept that `st_ino` of a copied-up object changes across a remount, and
   at copy-up for hard-linked lower files, in exchange for needing no stored
   origin.
-- We accept an extra `file_sync` of the parent directory per copy-up in
-  exchange for `fsync` of a copied-up file being enough. Its cost is not
-  measured.
-- We accept four extra RPCs (the guard) on mkdir over a whiteout, rmdir of a
-  directory that exists below, and directory renames that touch whiteouts, in
-  exchange for a crash there resolving to a legal view.
-- We accept that under a machine crash that also loses the guard, a deleted
-  lower name can return. Data is never lost in that case.
+- We accept a `file_sync` of the copy and one of the parent directory per
+  copy-up in exchange for `fsync` of a copied-up file being enough.
+- We accept the guard (a file made, written, synced, linked and unlinked)
+  and three or four directory syncs on mkdir over a whiteout, rmdir of a
+  directory that exists below, and directory renames that touch whiteouts
+  or a lower name, in exchange for a crash there, of the translator or of
+  the machine, resolving to a legal view. A rename of a file whose name
+  exists below costs one directory sync for the same reason.
+- We accept that a plain create, mkdir, unlink or rename is not synced by
+  the overlay, as it is not by the filesystem underneath: a machine crash
+  may lose it whole. A new file may then exist with the owner and mode the
+  crash left; it has no data yet.
 - The planner and executor split looks like indirection for a dozen short
   sequences. It is there so that crash ordering is one table that a host
   test replays, not eight hand-ordered functions.
@@ -654,7 +756,7 @@ other two:
   with a fault hook can check, one path at a time.
 - **Accept the windows with no guard.** Simplest. A translator crash inside
   an rmdir would bring deleted files back, with certainty, and the fix costs
-  four RPCs on rare operations.
+  a handful of RPCs on rare operations.
 
 ## Implementation reconciliation
 
@@ -681,61 +783,100 @@ requirement it did not see; "narrowed" means the code does less on purpose.
 | `struct netnode` | as drawn | plus `hash_next`, `hash`, `retained`, `ifmt` | The sketch named two indexes and the ring without their links. One hash table holds both keys. |
 | A stale cache hit | `ESTALE` | the old node is detached and a new one made; `node_get` returns the old one for the caller to release | Missed: the retain ring kept a replaced directory, so `ESTALE` lasted until 256 other directories had been walked (**measured**). |
 | Retain ring | inside `node_get` | `node_retain`, called by the lookup after it unlocked the directory | Sketch wrong: the eviction drops a reference, and the last drop locks a node, which a thread holding the directory's lock must not wait for. |
-| Stat after lookup | one `io_stat` per component in `netfs_validate_stat` | the probe's stat answers the call libnetfs makes right after the lookup, through a thread-local marker | Missed: saves one RPC per component. The marker is cleared by the next `netfs_validate_stat` or lookup on the thread. One hole: `O_CREAT|O_EXCL` on a name that exists skips libnetfs's stat, so the thread's next `netfs_validate_stat` of that same node is answered from the probe once. |
+| Stat after lookup | one `io_stat` per component in `netfs_validate_stat` | the probe's stat answers the call libnetfs makes right after the lookup, through a thread-local marker | Missed: saves one RPC per component. The marker carries the node's change sequence, so a node that changed since the probe is statted again; and the probe's stat is applied only to a node that has not changed since the lookup began. |
 | Search permission | not specified | checked against `nn_stat` as last filled, with no stat of the directory | Linux checks the overlay inode's attributes, which it does not refresh from a layer either. A client's `io_stat` does stat the layer. |
 | Lock-rank count | `node_lock` asserts zero | also `node_lock_adopt` and `node_lock_disown` | Missed: libnetfs locks nodes itself, before and after a callback, so the count has to be told. |
 | Parent release | `netfs_node_norefs` releases the parent | in a loop, not a recursion | Missed: a layer decides how deep the tree is. |
-| Snapshot builder | `open_build_snapshot` exported from `open.h` | static in `readdir.c` | Narrowed: stage 2's emptiness test will export it. |
+| Snapshot builder | `open_build_snapshot` exported from `open.h` | as drawn; it takes layer handles, not a node | So that it runs with no node lock, and so that rmdir can ask about a directory that has no node. |
 | Readdir reply | whole directory | at most 1 MiB per reply | Missed: glibc asks with no size limit, and a snapshot may hold 256 MiB. |
 | Entry order | not specified | top layer first | Linux lists the lowest layer first (D4). Nothing depends on it. |
 | `ifsock_getsockaddr` | forwarded | forwarded; the node keeps the port in `np->sockaddr` | The reply copies the right, so someone must hold it. |
-| Fault gate | `OVL_FAULT_AT`, `OVL_FAULT_ERRNO` | `OVERLAYFS_FAULT=fail:N` or `exit:N`; declared only | Synthesis decision. |
+| Fault gate | `OVL_FAULT_AT`, `OVL_FAULT_ERRNO` | `OVERLAYFS_FAULT=fail:N` or `exit:N` | Synthesis decision. |
 | RPC counters | none | `overlayfs.stats`, `stats.h` | To measure what a lookup costs. |
-| Stage 2 declarations | in `layer.h` and `node.h` | in `stage2/` | `layer.h` and `node.h` declare what exists. |
+
+### Stage 2
+
+Where the write code differs from the sketch in `stage2/*.h` (now folded
+into `txn.h`, `copyup.h`, `layer.h` and `node.h`) and from the stage 2
+brief.
+
+| What | Sketch | Code | Why |
+|---|---|---|---|
+| `struct slot` | holds `struct node *dir` and the child node | layer objects only; `struct mslot` in `mutate.c` adds the nodes | Sketch wrong for its own test seam: the host cannot build a slot that holds a libnetfs node. |
+| `US_NO_UPPER_DIR`; `txn_run` copies the directory chain up | a slot state and a job of the executor | no such state; the shell calls `copyup_ensure_dir` before `txn_run` | Same reason: the chain is made of nodes. A directory without an upper has only free slots, which is what the planner needs to know. |
+| Planner errors | `plan_unlink` assumes a visible non-directory | every planner returns the operation's errno for the slot it gets | So that the matrix checks the refusals too, against the view. |
+| `plan_rmdir (s, truly_empty)` | a parameter | `s->dir_empty`, `s->upper_bare`, filled by the caller | Rename needs the same two facts about its target. |
+| `PLAN_MAX_STEPS` | 10 | 14 | The syncs the matrix asked for. |
+| Guard removal | when the plan ends | after every directory of the window is synced, staging and the rename's source included | Sketch wrong under M2: the matrix lost the window's rename and kept the guard's unlink, and a deleted name came back. |
+| Guard publish | `link` | written, synced, `link` with replace, work directory synced | A guard left by a plan that could not remove it lists slots that plan filled, so replacing it loses nothing. |
+| Directory rename onto an empty directory | the rename replaces it | the target is moved to staging first whenever a later step can fail | Sketch wrong: the undo could not put a replaced directory back. Found by fault injection in the matrix. |
+| File rename with a lower source name | two links | two links with a sync of the target directory between them; the first link is the commit | Under M2 the whiteout could survive and the new name not: the only name of the file lost. |
+| Directory copy-up | mkdir, attributes, rename | also a sync before the rename, the times set again after it, a sync of the parent | The attributes must be on disk before the name; moving a directory changes its times (**measured**: copied-up directories showed the copy time). |
+| Shared whiteout and marker | made at mount | made and synced at mount | A whiteout whose inode is not on disk is a dangling entry after a machine crash. |
+| Self-test | moves a directory into upper and back | stays inside the work directory | It changed the upper root's mtime at every mount (**measured**), and a crash would have left a directory in the merged view. |
+| Opaque on rename | when the target name exists below | when the target's parent is merged, or the name exists below | Missed: Linux M6 is about the parent (**measured** against the Linux upper). |
+| `layer_mkfile` | takes `struct mut *` | takes none | It changes no name, and copy-up calls it with no lock held. |
+| `layer_copy_data` | two `layer_io` | a lower object and an upper object | It opens its own ports; nothing else needs them. |
+| `layer_set_size` | `struct upper_obj *` | a `layer_io` with `O_WRITE` | libdiskfs refuses `file_set_size` on a port without `O_WRITE`. |
+| `layer_lock_exclusive` | "a `file_lock` on work" | a second port opened with `O_READ`, on the upper root and on work | `file_lock` refuses a port with no access mode; the brief asks that the same upper is refused too. |
+| Fault gate | counts from the start | counts from the end of the mount (`layer_fault_arm`) | `N` must count the client's mutations, or `exit:1` would kill the mount. |
+| `stat_seq` (review finding 1) | per node, read in `node_get` | a global change counter read before the first probe; a node records its value | The reviewed fix still lost a change made between the probe and `node_get`. |
+| Node lock order (review finding 4) | by walking parents | by walking parents, and never waiting with a node lock held | A shadow root that a rename moved is no longer an ancestor of its node; no fixed order survives that. |
+| `node_born_upper` | one function, under `mut_lock` | `node_new_upper` (no lock) and `node_attach` | `dir_mkfile` needs a node and no name. |
+| `copyup_ensure_dir` errors | none named | `ENOENT` for a removed directory | Review finding 3. |
+| New object's group | "libdiskfs's rule" | the caller's group, or the directory's if it is setgid | **Measured**: Linux and the guest's ext2fs (which runs with `--no-inherit-dir-group`) both give the caller's group. |
+| `file_syncfs` | forwarded | forwarded without `do_children` | **Measured**: the overlay is a child translator of the upper's filesystem; with children the sync at unmount waited for itself and froze the guest's root filesystem. |
+| `UF_NODUMP`, `UF_IMMUTABLE`, `UF_APPEND` at copy-up | copied or logged | flags are not copied | Narrowed: no layer set in the test has them, and `file_chflags` is the call libdiskfs mishandles. |
+| Cancellation of a waiting copy-up | not specified | a thread that waits for another's copy-up of the same file cannot be interrupted | Narrowed; the copying thread itself returns `EINTR`. |
 
 ## libnetfs defaults
 
-What each library default or callback does in stage 1.
+What each library default or callback does.
 
 | Call | Behaviour |
 |---|---|
-| `netfs_attempt_statfs` | The numbers of the top layer's filesystem (the upper if there is one), with `ST_RDONLY`, `f_type` `FSTYPE_MISC`, `f_fsid` the translator's pid and `f_namelen` 255. |
+| `netfs_attempt_statfs` | The numbers of the filesystem that takes writes (the upper, or the top lower of a read-only overlay), with `f_type` `FSTYPE_MISC`, `f_fsid` the translator's pid, `f_namelen` the largest of the layers' (as Linux), and `ST_RDONLY` unless the overlay takes writes. |
 | `io_select` | The library default: always ready. Fifos and devices are served by the translators libnetfs starts on them, not by the overlay. |
-| `file_lock`, record locks | The library's, on the overlay node, not forwarded. Two upper names of one inode are one node, so they share a lock (**measured**). Locks are invisible to users of the layers. |
-| `file_chflags` | `EROFS`. Stage 2 must never forward the high 16 bits: libdiskfs leaks the node lock on them. |
+| `file_lock`, record locks | The library's, on the overlay node, not forwarded. Two upper names of one inode are one node, so they share a lock (**measured**). Locks survive copy-up and are invisible to users of the layers. |
+| `file_chflags` | The low 16 bits: owner check, copy-up, forwarded. Any high bit: `EPERM`, or `EOPNOTSUPP` for root, and nothing is sent: libdiskfs leaks the node lock on them. |
+| `file_chown`, `file_chmod` | Owner check against a fresh stat, as libdiskfs: only root gives a file away or sets bits for identities it lacks. A chown of a non-directory drops setuid, and setgid if group-execute is set, as Linux does for every caller. A write or truncate by a non-root caller drops them too. |
+| `file_utimens` | Owner check, copy-up, forwarded. libnetfs has turned "now" into a time, so a caller with only write permission cannot set the times to now, as on libdiskfs. |
 | `file_getcontrol` | The library default: the owner of the root, uid 0, or the translator's own uid. |
 | `file_get_storage_info` | The library default, `STORAGE_NETWORK`. Not forwarded. |
-| `file_sync`, `file_syncfs` | Succeed and do nothing; stage 1 writes nothing. |
+| `file_sync` | Forwarded to the upper object, a directory's too. A file still in a lower layer has nothing to sync (Linux F6). |
+| `file_syncfs` | Forwarded to the upper filesystem without its children. At shutdown its error is dropped, so a goaway is never left with RPCs inhibited. |
 | `dir_notice_changes`, `file_notice_changes` | The library default, `EOPNOTSUPP`. |
 | `netfs_append_args` | Prints `--lowerdir`, `--upperdir` and `--workdir` as given, so `fsysopts` shows them. There are no run-time options. |
-| Shutdown | `fsys_goaway` syncs through `netfs_attempt_syncfs`, which cannot fail, so a goaway is never left with RPCs inhibited. A busy mount answers `EBUSY` and keeps serving (**measured**). |
-| Access times | Ports that read are opened with `O_NOATIME`. The overlay sends no time change. A lookup in an ext2fs directory still lets ext2fs update that directory's atime by its own rule. |
+| Shutdown | A busy mount answers `EBUSY` and keeps serving (**measured**). The locks on upper and work go with the process. |
+| Access times | Ports that read are opened with `O_NOATIME`. The overlay sends no time change for a read. A lookup in an ext2fs directory still lets ext2fs update that directory's atime by its own rule. |
 | `st_nlink` | The real object's count; 1 for a directory merged from more than one layer, as Linux. |
 | `st_dev` | The translator's pid, one value for every node. A fifo or a node with a passive translator is answered by the translator started on it, as on every Hurd filesystem. |
 | `st_fstype` | `FSTYPE_MISC`. |
 | `st_blocks`, `st_blksize`, times, owner, mode | The real object's: the upper one if present, else the topmost lower. |
-| `file_set_translator` | Passive: `EROFS`. Active: the library's own, which touches no layer. |
+| `file_set_translator` | Passive: owner check, copy-up, the record is set on the upper object; the records of a symlink, device, fifo and socket make a node of that type, as glibc's `symlink`, `mknod`, `mkfifo` and `bind` expect. A 0:0 character device is refused with `EPERM`, as on Linux. Active: the library's own, which touches no layer. |
+| `ifsock_getsockaddr` | A socket whose passive record is exactly `/hurd/ifsock` gets no translator of the overlay's own; the layer's node is reopened without `O_NOTRANS` and asked for the address. The one place a layer lookup may cross a translator. |
 | `file_exec` | The library's. It honours the setuid and setgid bits a layer reports. |
 
 ## Open questions and risks
 
-- Is `dir_link` with `excl` off acceptable as a load-bearing primitive when
-  it is code-read and not measured? The self-test checks it at every mount,
-  and a guest probe of link-replace over a file and over a 0:0 device should
-  be the first thing run. If it fails on some upper filesystem, the fallback
-  is to link the object into `work/` and `dir_rename` it over the slot, which
-  costs one more step and no new idea.
-- Does libdiskfs keep rename and link durable in the order issued, on this
-  fork with its journal calls (`hurd/libdiskfs/dir-link.c:46`)? If it does,
-  M2 reduces to M1 and the "guard lost" case disappears. Not investigated.
+- Does libdiskfs keep rename and link durable in the order issued? The
+  plans do not assume it: every step that relies on an earlier one being on
+  disk has a sync between them, and the matrix checks all subsets. The one
+  assumption left is in `txn.h`: one rename is whole or missing.
 - Should the overlay refuse to start when the translator is not root? It
-  cannot give new files to other users then. Linux has no equivalent.
+  cannot give new files to other users then, and copy-up of a file it may
+  not read fails. Linux has no equivalent.
 - Should a read-only overlay with one lower be allowed? Linux refuses it
-  (research E1). This design allows it because it is useful for testing
-  stage 1.
+  (research E1). This design allows it because it is useful for testing.
 - What should a lower file named `.wh.<something>` do? Here it is an
   ordinary visible file, unless it is exactly `.wh..wh..opq`.
 - Is 256 MiB the right snapshot budget for a 2 GiB guest?
+- All name mutations are serial, and the emptiness check of rmdir and
+  rename lists the directory under `mut_lock`. A huge directory or a slow
+  upper stalls every other mutation for that long.
+- The node-lock rules were run on a uniprocessor guest kernel only.
+- A thread waiting for another thread's copy-up of the same file cannot be
+  cancelled.
 - The cost of a lookup is measured (tradeoffs, first item). `ls -l` of a
   5,000-entry directory took 0.36 s through the overlay on an ext2 upper
   against 0.08 s on ext2fs itself, and 0.34 s on a squashfs lower against
@@ -746,6 +887,7 @@ What each library default or callback does in stage 1.
 
 ## Next implementation step
 
-Stage 2. Start with `layer_model.c` and the planners of `stage2/txn.h`,
-because the crash matrix runs on the host before any upper directory is
-touched.
+None planned. What Linux has and this does not is listed under "What it
+does not do": redirect_dir (so a directory that exists below can be
+renamed), index (so hard links survive copy-up), metacopy (so chmod of a
+large lower file copies no data).
