@@ -66,8 +66,10 @@
    It is written to an unnamed file, synced, published by one link and
    the work directory synced, so it is never seen half written and is
    durable before the window opens.  It is unlinked when the plan ends,
-   after the directories the plan changed were synced.  mut_lock makes
-   plans serial, so one record is enough.
+   after the directories the plan changed were synced, and the work
+   directory is synced again: a record that came back after a machine
+   crash would be applied to slots that later operations have changed.
+   mut_lock makes plans serial, so one record is enough.
 
    Recovery at mount reads the state that exists and applies these
    rules, in this order; then it unlinks the record.

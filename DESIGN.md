@@ -481,7 +481,13 @@ slots, each the path of a directory below the upper root and a name, and
 flags. `GUARD_SRC` and `GUARD_DST` say that slot must not be absent, because
 it hides a lower name. `GUARD_RENAME` says the first slot is being renamed
 to the second. It is written to an unnamed file, synced, linked, and the
-work directory synced, before the first step of a window. Recovery reads
+work directory synced, before the first step of a window. Its removal is
+an unlink and a sync of the work directory, by a plan, by an undo and by
+recovery alike. Without that sync a power loss could bring the record of a
+finished plan back, and the next mount would apply it to slots that later
+operations had changed: after `mv a b` over a lower `a` and a later
+`ln b a`, rule 1 below would have replaced the new link by a whiteout
+(review finding A2b). Recovery reads
 the state that exists and applies three rules in order, each of which
 leaves a state in which it does nothing:
 
@@ -885,6 +891,7 @@ brief.
 | `plan_rmdir (s, truly_empty)` | a parameter | `s->dir_empty`, `s->upper_bare`, filled by the caller | Rename needs the same two facts about its target. |
 | `PLAN_MAX_STEPS` | 10 | 14 | The syncs the matrix asked for. |
 | Guard removal | when the plan ends | after every directory of the window is synced, staging and the rename's source included | Sketch wrong under M2: the matrix lost the window's rename and kept the guard's unlink, and a deleted name came back. |
+| Guard removal, again | `unlink` | `unlink`, then a sync of the work directory | Review finding A2b: a record that a machine crash brought back was applied to slots that later operations had changed. |
 | Guard publish | `link` | written, synced, `link` with replace, work directory synced | A guard left by a plan that could not remove it describes a state that plan has left behind, so replacing it loses nothing. |
 | Guard record | a list of slots that must not be absent | also "a rename from the first slot to the second is under way" | Missed: the sketch named a third state for a file rename (both names) and one for a directory rename (target gone). The guest test accepts only the old view or the new one, and with the rename recorded recovery can finish it. |
 | Undo | renames and whiteout unlinks | also a link into a free slot; a step that fails after a link that replaced a file is tried once more instead | A replaced file cannot be put back, so the only way from there is forward, as recovery goes. |

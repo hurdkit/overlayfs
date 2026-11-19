@@ -386,11 +386,18 @@ guard_publish (struct mut *m, struct txn_env *env, const struct txn_args *a,
   return err;
 }
 
+/* The unlink is synced: a record that a machine crash brings back
+   would be applied, at the next mount, to slots that later operations
+   have changed.  */
 static error_t
 guard_remove (struct mut *m, struct txn_env *env)
 {
   error_t err = layer_unlink (m, &env->work, OVL_GUARD_NAME);
-  return err == ENOENT ? 0 : err;
+  if (err == ENOENT)
+    return 0;
+  if (!err)
+    err = layer_sync (&env->work.o, true);
+  return err;
 }
 
 /* Open the directory PATH below the upper root.  *EXISTS is false if a
