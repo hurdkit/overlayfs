@@ -182,14 +182,107 @@ error_t layer_getsockaddr (const struct layer_obj *obj, uintptr_t *addr);
 /* STATFS_BUF is a struct statfs.  */
 error_t layer_statfs (const struct layer_obj *obj, void *statfs_buf);
 
+/* ---- Changing one upper object (stage 2) ---- */
+
+/* The first string of the passive translator record that makes a node
+   of each special type (hurd/paths.h; layer_hurd.c checks them).  The
+   whiteout is OVL_REC_CHRDEV with the arguments "0" and "0".  */
+#define OVL_REC_SYMLINK "/hurd/symlink"
+#define OVL_REC_CHRDEV "/hurd/chrdev"
+#define OVL_REC_BLKDEV "/hurd/blkdev"
+#define OVL_REC_FIFO "/hurd/fifo"
+#define OVL_REC_IFSOCK "/hurd/ifsock"
+
+/* Each is one RPC and is atomic on its own.  None changes a name, so
+   none needs mut_lock.  The caller holds the node lock if the object
+   has a node.  Each starts with layer_fault_gate.  */
+struct timespec;
+
+/* Write *LEN bytes at OFF; *LEN becomes the count written.  */
+error_t layer_write (const struct layer_io *io, off_t off, size_t *len,
+		     const void *buf);
+/* IO must have O_WRITE: libdiskfs refuses file_set_size otherwise.  */
+error_t layer_set_size (const struct layer_io *io, off_t size);
+error_t layer_chmod (struct upper_obj *obj, uint32_t mode);
+error_t layer_chown (struct upper_obj *obj, uint32_t uid, uint32_t gid);
+error_t layer_chauthor (struct upper_obj *obj, uint32_t author);
+/* NULL leaves that time alone.  */
+error_t layer_utimens (struct upper_obj *obj, const struct timespec *atime,
+		       const struct timespec *mtime);
+/* Low 16 flag bits only.  High bits are refused by the caller and never
+   sent: libdiskfs leaks the node lock on them.  */
+error_t layer_chflags (struct upper_obj *obj, uint16_t flags);
+/* Set the passive translator record ARGZ.  The layer turns the records
+   of a symlink, a device, a fifo and a socket into a node of that type,
+   which is how every such node is made on the Hurd.  An empty record
+   removes the passive translator.  */
+error_t layer_set_translator (struct upper_obj *obj, const char *argz,
+			      size_t argz_len);
+/* Not behind the fault gate: a sync changes what survives a machine
+   crash, not what the layer holds.  */
+error_t layer_sync (const struct layer_obj *obj, bool wait);
+error_t layer_syncfs (const struct layer_obj *root, bool wait);
+
+/* Create a file with no name in the filesystem of DIR, with permission
+   bits MODE, owned by the translator.  It vanishes when its last port
+   goes, also after a crash.  It changes no name, so it takes no
+   struct mut.  */
+error_t layer_mkfile (struct upper_obj *dir, uint32_t mode,
+		      struct upper_obj *out);
+
+/* Copy SIZE bytes of SRC to DST from offset 0, then set DST's size to
+   SIZE.  A block of zero bytes is not written, because SEEK_HOLE fails
+   on every filesystem here.  Returns EINTR when the calling RPC was
+   cancelled.  DST has no name yet, so this takes no struct mut.  */
+error_t layer_copy_data (const struct layer_obj *src, struct upper_obj *dst,
+			 uint64_t size);
+
+/* An exclusive, non-blocking advisory lock on OBJ, held until the port
+   OBJ dies.  EWOULDBLOCK if another holder exists.  */
+error_t layer_lock_exclusive (const struct layer_obj *obj);
+
+/* ---- Changing names in upper and work (stage 2) ---- */
+
+/* Proof that the caller holds mut_lock.  Made by mut_enter () in
+   mutate.c (and by the host tests).  Every function below takes it, so
+   a namespace change outside the mutation lock does not compile.  */
+struct mut;
+
+enum link_mode { LINK_EXCL, LINK_REPLACE };
+
+/* Give OBJ the name NAME in DIR.  One atomic RPC.  LINK_EXCL fails with
+   EEXIST if the name exists.  LINK_REPLACE swaps out an existing
+   non-directory in the same step and fails with EISDIR on a directory
+   (measured on ext2fs and tmpfs).  */
+error_t layer_link (struct mut *m, struct upper_obj *dir, const char *name,
+		    struct upper_obj *obj, enum link_mode mode);
+
+/* dir_rename.  EXCL fails with EEXIST if TO exists.  Atomic.  Measured:
+   a non-directory replaces a non-directory or a whiteout; a directory
+   replaces only an empty directory, and gives ENOTDIR over a whiteout;
+   a non-directory over a directory gives EISDIR.  */
+error_t layer_rename (struct mut *m, struct upper_obj *fromdir,
+		      const char *from, struct upper_obj *todir,
+		      const char *to, bool excl);
+
+error_t layer_unlink (struct mut *m, struct upper_obj *dir,
+		      const char *name);
+error_t layer_rmdir (struct mut *m, struct upper_obj *dir,
+		     const char *name);
+/* mkdir with permission bits MODE, then return the new directory.  Used
+   only inside the work directory; a directory reaches upper by
+   layer_rename.  */
+error_t layer_mkdir (struct mut *m, struct upper_obj *dir, const char *name,
+		     uint32_t mode, struct upper_obj *out);
+
 /* ---- Fault hook ---- */
 
-/* Every function that changes a layer (stage 2) starts with this gate.
-   In overlayfs.static it is an empty inline.  In overlayfs.fault
+/* Every function that changes a layer starts with this gate.  In
+   overlayfs.static it is an empty inline.  In overlayfs-fault.static
    (-DOVL_FAULT) it counts calls and, at the count given by
-   OVERLAYFS_FAULT=fail:N or exit:N in the environment, returns EIO or
-   calls _exit (77).  The code after the gate is the same in both
-   binaries.  */
+   OVERLAYFS_FAULT=fail:N or exit:N in the environment, prints
+   "OVERLAYFS_FAULT fired" and returns EIO or calls _exit (77).  The
+   code after the gate is the same in both binaries.  */
 #ifdef OVL_FAULT
 error_t layer_fault_gate (const char *step_name);
 #else

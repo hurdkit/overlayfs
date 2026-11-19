@@ -1,0 +1,462 @@
+/* txn_plan.c - The planners: one slot or two in, a step list out.
+
+   Copyright (C) 2026 Free Software Foundation, Inc.
+
+   This file is part of the GNU Hurd.
+
+   The GNU Hurd is free software; you can redistribute it and/or modify it
+   under the terms of the GNU General Public License as published by
+   the Free Software Foundation; either version 2, or (at your option)
+   any later version.
+
+   The GNU Hurd is distributed in the hope that it will be useful, but
+   WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+   General Public License for more details.
+
+   You should have received a copy of the GNU General Public License
+   along with this program; if not, write to the Free Software
+   Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111, USA. */
+
+/* Pure: no RPC, no lock, no allocation.  The order of the steps in each
+   plan is the crash analysis; DESIGN.md section E reads these lists.
+
+   Two rules recur.
+
+   A sync stands between a step whose loss would lose data or bring a
+   deleted name back, and the step that relies on it.  Under a machine
+   crash any unsynced name change may be missing while a later one
+   survived.
+
+   A guard is cleared only after every directory the window touched was
+   synced, the staging directory included, so the guard cannot go while
+   the window is still open on disk.  */
+
+#include "txn.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+static struct step *
+add (struct plan *p, enum step_op op, enum step_view after)
+{
+  if (p->nsteps == PLAN_MAX_STEPS)
+    abort ();
+  struct step *s = &p->steps[p->nsteps++];
+  memset (s, 0, sizeof *s);
+  s->op = op;
+  s->after = after;
+  return s;
+}
+
+static void
+add_commit (struct plan *p)
+{
+  p->commit = p->nsteps - 1;
+}
+
+static void
+add_link (struct plan *p, enum step_ref dir, enum step_name name,
+	  enum step_ref obj, enum link_mode mode, enum step_view after)
+{
+  struct step *s = add (p, ST_LINK, after);
+  s->dir = dir;
+  s->name = name;
+  s->obj = obj;
+  s->link_mode = mode;
+}
+
+static void
+add_rename (struct plan *p, enum step_ref dir, enum step_name name,
+	    enum step_ref dir2, enum step_name name2, bool excl,
+	    enum step_view after)
+{
+  struct step *s = add (p, ST_RENAME, after);
+  s->dir = dir;
+  s->name = name;
+  s->dir2 = dir2;
+  s->name2 = name2;
+  s->excl = excl;
+}
+
+static void
+add_dir_name (struct plan *p, enum step_op op, enum step_ref dir,
+	      enum step_name name, enum step_view after)
+{
+  struct step *s = add (p, op, after);
+  s->dir = dir;
+  s->name = name;
+}
+
+static void
+add_obj (struct plan *p, enum step_op op, enum step_ref obj,
+	 enum step_view after)
+{
+  add (p, op, after)->obj = obj;
+}
+
+static void
+add_guard (struct plan *p, unsigned slots)
+{
+  add (p, ST_GUARD_SET, SV_OLD)->guard = slots;
+}
+
+static void
+plan_init (struct plan *p)
+{
+  p->nsteps = 0;
+  p->commit = 0;
+}
+
+error_t
+plan_unlink (const struct slot *s, struct plan *p)
+{
+  plan_init (p);
+  if (s->visible == V_NEGATIVE)
+    return ENOENT;
+  if (s->visible == V_DIR)
+    return EISDIR;
+
+  if (s->upper == US_NONDIR && !s->lower_positive)
+    add_dir_name (p, ST_UNLINK, R_SRC_DIR, N_SRC, SV_NEW);
+  else
+    /* The whiteout takes the place of the upper file in one directory
+       rewrite, or fills an empty slot over the lower file.  */
+    add_link (p, R_SRC_DIR, N_SRC, R_WHITEOUT,
+	      s->upper == US_NONDIR ? LINK_REPLACE : LINK_EXCL, SV_NEW);
+  add_commit (p);
+  return 0;
+}
+
+error_t
+plan_rmdir (const struct slot *s, struct plan *p)
+{
+  plan_init (p);
+  if (s->visible == V_NEGATIVE)
+    return ENOENT;
+  if (s->visible == V_NONDIR)
+    return ENOTDIR;
+  if (!s->dir_empty)
+    return ENOTEMPTY;
+
+  if (s->upper == US_ABSENT)
+    {
+      add_link (p, R_SRC_DIR, N_SRC, R_WHITEOUT, LINK_EXCL, SV_NEW);
+      add_commit (p);
+    }
+  else if (!s->lower_positive && s->upper_bare)
+    {
+      add_dir_name (p, ST_RMDIR, R_SRC_DIR, N_SRC, SV_NEW);
+      add_commit (p);
+    }
+  else if (!s->lower_positive)
+    {
+      /* Only whiteouts and a marker are left inside.  Nothing below the
+	 slot can show, so moving the directory out is the whole
+	 removal.  */
+      add_rename (p, R_SRC_DIR, N_SRC, R_STAGING, N_TMP1, true, SV_NEW);
+      add_commit (p);
+      add_dir_name (p, ST_PURGE_WORK, R_STAGING, N_TMP1, SV_NEW);
+    }
+  else
+    {
+      /* The directory is moved out whole: emptying it in place would
+	 bring the lower names its whiteouts hide back one by one.  */
+      add_guard (p, GUARD_SRC);
+      add_rename (p, R_SRC_DIR, N_SRC, R_STAGING, N_TMP1, true, SV_WINDOW);
+      add_link (p, R_SRC_DIR, N_SRC, R_WHITEOUT, LINK_EXCL, SV_NEW);
+      add_commit (p);
+      add_dir_name (p, ST_SYNC, R_SRC_DIR, N_NONE, SV_NEW);
+      add_dir_name (p, ST_SYNC, R_STAGING, N_NONE, SV_NEW);
+      add (p, ST_GUARD_CLEAR, SV_NEW);
+      add_dir_name (p, ST_PURGE_WORK, R_STAGING, N_TMP1, SV_NEW);
+    }
+  return 0;
+}
+
+error_t
+plan_create (const struct slot *s, bool have_object, bool replace,
+	     struct plan *p)
+{
+  enum step_ref obj = have_object ? R_SRC_OBJ : R_TMP0;
+
+  plan_init (p);
+  if (s->visible == V_DIR)
+    return replace ? EISDIR : EEXIST;
+  if (s->visible == V_NONDIR && !replace)
+    return EEXIST;
+
+  if (!have_object)
+    {
+      add (p, ST_MKFILE, SV_OLD);
+      add_obj (p, ST_SET_ATTRS, R_TMP0, SV_OLD);
+    }
+  /* Over a whiteout, or over the file being replaced, the new object
+     takes the slot in one directory rewrite.  */
+  add_link (p, R_SRC_DIR, N_SRC, obj,
+	    s->upper == US_ABSENT ? LINK_EXCL : LINK_REPLACE, SV_NEW);
+  add_commit (p);
+  return 0;
+}
+
+error_t
+plan_mkdir (const struct slot *s, struct plan *p)
+{
+  plan_init (p);
+  if (s->visible != V_NEGATIVE)
+    return EEXIST;
+
+  add (p, ST_MKDIR_WORK, SV_OLD);
+  add_obj (p, ST_SET_ATTRS, R_TMP0, SV_OLD);
+  if (s->upper == US_ABSENT)
+    {
+      add_rename (p, R_STAGING, N_TMP0, R_SRC_DIR, N_SRC, true, SV_NEW);
+      add_commit (p);
+      return 0;
+    }
+
+  /* Over a whiteout.  The directory is opaque, and that is durable,
+     before it has a name in upper: what the whiteout hid stays hidden.
+     A directory cannot be renamed over a whiteout, so the whiteout goes
+     first, inside a guard.  */
+  add_obj (p, ST_SET_OPAQUE, R_TMP0, SV_OLD);
+  add_obj (p, ST_SYNC, R_TMP0, SV_OLD);
+  add_guard (p, GUARD_SRC);
+  add_dir_name (p, ST_UNLINK, R_SRC_DIR, N_SRC, SV_WINDOW);
+  add_rename (p, R_STAGING, N_TMP0, R_SRC_DIR, N_SRC, true, SV_NEW);
+  add_commit (p);
+  add_dir_name (p, ST_SYNC, R_SRC_DIR, N_NONE, SV_NEW);
+  add_dir_name (p, ST_SYNC, R_STAGING, N_NONE, SV_NEW);
+  add (p, ST_GUARD_CLEAR, SV_NEW);
+  return 0;
+}
+
+void
+plan_copyup (bool is_dir, bool with_data, bool detached, struct plan *p)
+{
+  plan_init (p);
+  if (is_dir)
+    {
+      add (p, ST_MKDIR_WORK, SV_OLD);
+      add_obj (p, ST_SET_ATTRS, R_TMP0, SV_OLD);
+      add_obj (p, ST_SYNC, R_TMP0, SV_OLD);
+      add_rename (p, R_STAGING, N_TMP0, R_SRC_DIR, N_SRC, true, SV_NEW);
+      add_commit (p);
+    }
+  else
+    {
+      add (p, ST_MKFILE, SV_OLD);
+      if (with_data)
+	add_obj (p, ST_COPY_DATA, R_TMP0, SV_OLD);
+      add_obj (p, ST_SET_ATTRS, R_TMP0, SV_OLD);
+      add_obj (p, ST_SYNC, R_TMP0, SV_OLD);
+      if (detached)
+	{
+	  p->commit = p->nsteps;
+	  return;
+	}
+      add_link (p, R_SRC_DIR, N_SRC, R_TMP0, LINK_EXCL, SV_NEW);
+      add_commit (p);
+    }
+  /* The new name is synced so that an fsync of the copy, or of anything
+     later made inside the directory, is enough to keep it.  */
+  add_dir_name (p, ST_SYNC, R_SRC_DIR, N_NONE, SV_NEW);
+  add_dir_name (p, ST_RESTORE_TIMES, R_SRC_DIR, N_NONE, SV_NEW);
+}
+
+static error_t
+plan_rename_file (const struct slot *src, const struct slot *dst,
+		  struct plan *p)
+{
+  bool dst_empty_slot = dst->upper == US_ABSENT;
+
+  if (dst->visible == V_DIR)
+    return EISDIR;
+
+  if (!src->lower_positive)
+    {
+      add_rename (p, R_SRC_DIR, N_SRC, R_DST_DIR, N_DST, dst_empty_slot,
+		  SV_NEW);
+      add_commit (p);
+      return 0;
+    }
+
+  /* The source name exists below, so it needs a whiteout.  A rename
+     would leave the slot empty and show the stale lower file.  Two
+     links never do: first the target names the file too, then the
+     whiteout takes the source name.  The first link is the commit: the
+     target has been replaced and both names reach the data.  It is
+     synced before the source name goes, or a machine crash could keep
+     the whiteout and lose the only name of the file.  */
+  add_link (p, R_DST_DIR, N_DST, R_SRC_OBJ,
+	    dst_empty_slot ? LINK_EXCL : LINK_REPLACE, SV_BOTH_NAMES);
+  add_commit (p);
+  add_dir_name (p, ST_SYNC, R_DST_DIR, N_NONE, SV_BOTH_NAMES);
+  add_link (p, R_SRC_DIR, N_SRC, R_WHITEOUT, LINK_REPLACE, SV_NEW);
+  return 0;
+}
+
+static error_t
+plan_rename_dir (const struct slot *src, const struct slot *dst,
+		 struct plan *p)
+{
+  bool src_needs_whiteout = src->lower_positive;
+  bool dst_is_dir = dst->upper == US_DIR || dst->upper == US_DIR_OPAQUE;
+  /* The target slot must be emptied by a step of its own: a directory
+     cannot be renamed over a whiteout, nor over a directory that still
+     holds whiteouts.  */
+  bool unlink_dst = dst->upper == US_WHITEOUT;
+  /* An empty target directory could be replaced by the rename itself,
+     but when a step that can fail follows, the undo must be able to put
+     the target back.  */
+  bool move_dst_out = dst_is_dir && (!dst->upper_bare || src_needs_whiteout);
+  bool dst_window = (unlink_dst || move_dst_out) && dst->lower_positive;
+  unsigned guard = (src_needs_whiteout ? GUARD_SRC : 0)
+    | (dst_window ? GUARD_DST : 0);
+  enum step_view gap;
+
+  if (slot_dir_has_lower (src))
+    return EXDEV;
+  if (dst->visible == V_NONDIR)
+    return ENOTDIR;
+  if (dst->visible == V_DIR && !dst->dir_empty)
+    return ENOTEMPTY;
+
+  /* Linux M6: over a name that exists below, the directory must not
+     merge with it.  The marker changes nothing where the directory is
+     now, because an upper-only directory has nothing below it.  */
+  if (dst->lower_positive && src->upper != US_DIR_OPAQUE)
+    {
+      add_obj (p, ST_SET_OPAQUE, R_SRC_OBJ, SV_OLD);
+      add_obj (p, ST_SYNC, R_SRC_OBJ, SV_OLD);
+    }
+  if (guard)
+    add_guard (p, guard);
+
+  gap = dst_window ? SV_WINDOW : move_dst_out ? SV_TARGET_GONE : SV_OLD;
+  if (unlink_dst)
+    add_dir_name (p, ST_UNLINK, R_DST_DIR, N_DST, gap);
+  else if (move_dst_out)
+    add_rename (p, R_DST_DIR, N_DST, R_STAGING, N_TMP1, true, gap);
+
+  add_rename (p, R_SRC_DIR, N_SRC, R_DST_DIR, N_DST,
+	      !(dst_is_dir && !move_dst_out),
+	      src_needs_whiteout ? SV_WINDOW : SV_NEW);
+  if (src_needs_whiteout)
+    add_link (p, R_SRC_DIR, N_SRC, R_WHITEOUT, LINK_EXCL, SV_NEW);
+  add_commit (p);
+
+  if (guard)
+    {
+      add_dir_name (p, ST_SYNC, R_SRC_DIR, N_NONE, SV_NEW);
+      add_dir_name (p, ST_SYNC, R_DST_DIR, N_NONE, SV_NEW);
+      if (move_dst_out)
+	add_dir_name (p, ST_SYNC, R_STAGING, N_NONE, SV_NEW);
+      add (p, ST_GUARD_CLEAR, SV_NEW);
+    }
+  if (move_dst_out)
+    add_dir_name (p, ST_PURGE_WORK, R_STAGING, N_TMP1, SV_NEW);
+  return 0;
+}
+
+error_t
+plan_rename (const struct slot *src, const struct slot *dst, bool excl,
+	     struct plan *p)
+{
+  plan_init (p);
+  if (src->visible == V_NEGATIVE)
+    return ENOENT;
+  if (excl && dst->visible != V_NEGATIVE)
+    return EEXIST;
+  return src->visible == V_DIR
+    ? plan_rename_dir (src, dst, p) : plan_rename_file (src, dst, p);
+}
+
+enum guard_action
+recover_decide (bool dir_exists, enum upper_slot slot)
+{
+  return dir_exists && slot == US_ABSENT ? GA_LINK_WHITEOUT : GA_NOTHING;
+}
+
+/* ---- the guard record ----
+
+   "ovlguard1\n", a count byte, then per slot the path and the name,
+   each as a 16-bit little-endian length and that many bytes.  */
+
+static const char guard_magic[] = "ovlguard1\n";
+#define GUARD_MAGIC_LEN (sizeof guard_magic - 1)
+
+static bool
+put_string (char *buf, size_t size, size_t *pos, const char *s)
+{
+  size_t len = strlen (s);
+  if (len > UINT16_MAX || size - *pos < len + 2)
+    return false;
+  buf[(*pos)++] = len & 0xff;
+  buf[(*pos)++] = len >> 8;
+  memcpy (buf + *pos, s, len);
+  *pos += len;
+  return true;
+}
+
+size_t
+guard_encode (const struct guard_slot *slots, unsigned n, char *buf,
+	      size_t size)
+{
+  size_t pos = GUARD_MAGIC_LEN;
+
+  if (size < pos + 1 || n > 2)
+    return 0;
+  memcpy (buf, guard_magic, pos);
+  buf[pos++] = n;
+  for (unsigned i = 0; i < n; i++)
+    if (!put_string (buf, size, &pos, slots[i].path)
+	|| !put_string (buf, size, &pos, slots[i].name))
+      return 0;
+  return pos;
+}
+
+static bool
+get_string (const char *buf, size_t len, size_t *pos, char *out, size_t max)
+{
+  if (len - *pos < 2)
+    return false;
+  size_t n = (unsigned char) buf[*pos] | (unsigned char) buf[*pos + 1] << 8;
+  *pos += 2;
+  if (n >= max || len - *pos < n || memchr (buf + *pos, '\0', n))
+    return false;
+  memcpy (out, buf + *pos, n);
+  out[n] = '\0';
+  *pos += n;
+  return true;
+}
+
+error_t
+guard_decode (const char *buf, size_t len, struct guard_slot *slots,
+	      unsigned *n)
+{
+  size_t pos = GUARD_MAGIC_LEN;
+
+  if (len < pos + 1 || memcmp (buf, guard_magic, pos) != 0)
+    return EIO;
+  unsigned count = (unsigned char) buf[pos++];
+  if (count > 2)
+    return EIO;
+  for (unsigned i = 0; i < count; i++)
+    {
+      if (!get_string (buf, len, &pos, slots[i].path, sizeof slots[i].path)
+	  || !get_string (buf, len, &pos, slots[i].name,
+			  sizeof slots[i].name))
+	return EIO;
+      size_t namelen = strlen (slots[i].name);
+      if (namelen == 0 || strchr (slots[i].name, '/')
+	  || merge_name_reserved (slots[i].name, namelen)
+	  || strcmp (slots[i].name, ".") == 0
+	  || strcmp (slots[i].name, "..") == 0)
+	return EIO;
+    }
+  if (pos != len)
+    return EIO;
+  *n = count;
+  return 0;
+}

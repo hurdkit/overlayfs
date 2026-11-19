@@ -1,0 +1,1086 @@
+/* crash.c - The crash matrix: every plan, every slot state, every point
+   at which the translator or the machine can die.
+
+   Copyright (C) 2026 Free Software Foundation, Inc.
+
+   This file is part of the GNU Hurd.
+
+   The GNU Hurd is free software; you can redistribute it and/or modify it
+   under the terms of the GNU General Public License as published by
+   the Free Software Foundation; either version 2, or (at your option)
+   any later version.
+
+   The GNU Hurd is distributed in the hope that it will be useful, but
+   WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+   General Public License for more details.
+
+   You should have received a copy of the GNU General Public License
+   along with this program; if not, write to the Free Software
+   Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111, USA. */
+
+/* The planners and the executor of the translator run here against
+   layer_model.c.  For every operation and every state of the slots it
+   touches (what upper holds at the name, and what the two lower layers
+   hold), the test
+
+     - takes the merged view before, with merge.c, and works out the
+       view after from the view alone, without the plan;
+     - runs the plan and compares;
+     - M1: stops the plan before each layer mutation, lets the
+       translator die, mounts again, and requires the view the label of
+       the last finished step names; then crashes the recovery itself
+       at each of its mutations and requires the same view;
+     - M2: at each of those points, and at the end, drops every subset
+       of the name changes that were not synced, mounts, and requires
+       the old view, the new view, or the named third state;
+     - fails each layer mutation in turn, and separately that one and
+       all after it, and requires a legal view at once (first case) and
+       after the next mount (both).
+
+   A view lists every visible path with its type, data and attributes,
+   so "old or new" also means that no deleted lower name is back and no
+   file's data is gone or unsynced under its name.  */
+
+#include "../txn.h"
+#include "layer_model.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+struct mut { int unused; };
+static struct mut the_mut;
+
+static int failures;
+static unsigned long n_runs, n_m1, n_m1_recovery, n_m2, n_m2_recovery,
+  n_fail;
+static const char *context = "";
+
+static void
+fail (const char *fmt, ...)
+{
+  va_list ap;
+  va_start (ap, fmt);
+  fprintf (stderr, "FAIL %s: ", context);
+  vfprintf (stderr, fmt, ap);
+  fputc ('\n', stderr);
+  va_end (ap);
+  if (++failures > 40)
+    {
+      fprintf (stderr, "too many failures\n");
+      exit (1);
+    }
+}
+
+/* ---- the merged view ---- */
+
+struct vent
+{
+  char path[64];
+  char kind;                  /* 'f' or 'd' */
+  int data, mode, uid;
+};
+
+struct view
+{
+  int n;
+  struct vent e[48];
+};
+
+static void
+view_put (struct view *v, const char *path, char kind, int data, int mode,
+	  int uid)
+{
+  struct vent *e = &v->e[v->n++];
+  if (v->n > 48)
+    abort ();
+  snprintf (e->path, sizeof e->path, "%s", path);
+  e->kind = kind;
+  e->data = data;
+  e->mode = mode;
+  e->uid = uid;
+}
+
+static void
+view_walk (struct view *v, const char *prefix, const struct layer_obj *dirs,
+	   unsigned ndirs)
+{
+  char names[MENT_MAX * 4][MNAME_MAX];
+  int nnames = 0;
+
+  for (unsigned d = 0; d < ndirs; d++)
+    {
+      const struct mobj *o = &model.obj[dirs[d].handle - 1];
+      for (int i = 0; i < o->nent; i++)
+	{
+	  int k;
+	  for (k = 0; k < nnames && strcmp (names[k], o->ent[i].name); k++)
+	    ;
+	  if (k == nnames
+	      && !merge_name_reserved (o->ent[i].name,
+				       strlen (o->ent[i].name)))
+	    strcpy (names[nnames++], o->ent[i].name);
+	}
+    }
+
+  struct merge *m = malloc (sizeof *m);
+  for (int k = 0; k < nnames; k++)
+    {
+      char path[64];
+      snprintf (path, sizeof path, "%s%s%s", prefix, *prefix ? "/" : "",
+		names[k]);
+      merge_init (m);
+      for (unsigned d = 0; d < ndirs; d++)
+	{
+	  struct probe p;
+	  layer_probe (&dirs[d], names[k], d + 1 < ndirs, &p);
+	  if (!merge_feed (m, &p))
+	    break;
+	}
+      if (m->kind == V_ERROR)
+	abort ();
+      if (m->kind == V_NONDIR)
+	{
+	  const struct mobj *o = &model.obj[m->top.obj.handle - 1];
+	  view_put (v, path, 'f', o->data, o->mode, o->uid);
+	}
+      else if (m->kind == V_DIR)
+	{
+	  struct layer_obj sub[3];
+	  unsigned nsub = m->ndirs;
+	  const struct mobj *o = &model.obj[m->dirs[0].handle - 1];
+	  memcpy (sub, m->dirs, nsub * sizeof *sub);
+	  view_put (v, path, 'd', 0, o->mode, o->uid);
+	  view_walk (v, path, sub, nsub);
+	}
+    }
+  free (m);
+}
+
+static int
+vent_cmp (const void *a, const void *b)
+{
+  return strcmp (((const struct vent *) a)->path,
+		 ((const struct vent *) b)->path);
+}
+
+#define NLOWER 2
+
+static void
+view_take (struct view *v, unsigned first_layer)
+{
+  struct layer_obj roots[NLOWER + 1];
+  unsigned n = 0;
+  for (unsigned l = first_layer; l <= NLOWER; l++)
+    roots[n++] = model_handle (model.root[l]);
+  v->n = 0;
+  view_walk (v, "", roots, n);
+  qsort (v->e, v->n, sizeof v->e[0], vent_cmp);
+}
+
+static const struct vent *
+view_find (const struct view *v, const char *path)
+{
+  for (int i = 0; i < v->n; i++)
+    if (strcmp (v->e[i].path, path) == 0)
+      return &v->e[i];
+  return NULL;
+}
+
+static bool
+under (const char *path, const char *dir)
+{
+  size_t len = strlen (dir);
+  return strncmp (path, dir, len) == 0 && path[len] == '/';
+}
+
+static bool
+view_has_children (const struct view *v, const char *path)
+{
+  for (int i = 0; i < v->n; i++)
+    if (under (v->e[i].path, path))
+      return true;
+  return false;
+}
+
+static void
+view_remove (struct view *v, const char *path)
+{
+  int kept = 0;
+  for (int i = 0; i < v->n; i++)
+    if (strcmp (v->e[i].path, path) != 0 && !under (v->e[i].path, path))
+      v->e[kept++] = v->e[i];
+  v->n = kept;
+}
+
+static void
+view_add (struct view *v, const char *path, char kind, int data, int mode,
+	  int uid)
+{
+  view_put (v, path, kind, data, mode, uid);
+  qsort (v->e, v->n, sizeof v->e[0], vent_cmp);
+}
+
+static void
+view_move (struct view *v, const char *src, const char *dst)
+{
+  size_t len = strlen (src);
+  view_remove (v, dst);
+  for (int i = 0; i < v->n; i++)
+    if (strcmp (v->e[i].path, src) == 0 || under (v->e[i].path, src))
+      {
+	char moved[64];
+	snprintf (moved, sizeof moved, "%s%s", dst, v->e[i].path + len);
+	strcpy (v->e[i].path, moved);
+      }
+  qsort (v->e, v->n, sizeof v->e[0], vent_cmp);
+}
+
+/* LENIENT names the one path whose data and attributes a machine crash
+   may leave undefined: an object the operation made new.  Nothing was
+   in it yet.  */
+static bool
+view_eq (const struct view *got, const struct view *want,
+	 const char *lenient)
+{
+  if (got->n != want->n)
+    return false;
+  for (int i = 0; i < got->n; i++)
+    {
+      const struct vent *g = &got->e[i], *w = &want->e[i];
+      bool loose = lenient && strcmp (g->path, lenient) == 0;
+      if (strcmp (g->path, w->path) != 0 || g->kind != w->kind)
+	return false;
+      if (g->data != w->data && !(loose && g->data == -1))
+	return false;
+      if ((g->mode != w->mode || g->uid != w->uid)
+	  && !(loose && g->mode == -1 && g->uid == -1))
+	return false;
+    }
+  return true;
+}
+
+static void
+view_print (const char *title, const struct view *v)
+{
+  fprintf (stderr, "  %s:", title);
+  for (int i = 0; i < v->n; i++)
+    fprintf (stderr, " %s(%c,%d,%o,%d)", v->e[i].path, v->e[i].kind,
+	     v->e[i].data, (unsigned) v->e[i].mode, v->e[i].uid);
+  fputc ('\n', stderr);
+}
+
+/* ---- slot states ---- */
+
+/* What the two lower layers hold at the name.  */
+enum { L_NONE, L_FILE, L_DIR, L_DIR_FULL, L_DIR_DIR, L_WHITEOUT_FILE, L_MAX };
+/* What upper holds.  */
+enum { U_ABSENT, U_WHITEOUT, U_FILE, U_DIR, U_DIR_WH, U_DIR_OPAQUE,
+       U_DIR_OPAQUE_WH, U_DIR_FULL, U_MAX };
+
+static void
+add_in (unsigned layer, const char *base, const char *leaf, char kind,
+	int tag)
+{
+  char path[64];
+  snprintf (path, sizeof path, "%s/%s", base, leaf);
+  model_add (layer, path, kind, tag);
+}
+
+static void
+build_slot (int U, int L, const char *path, int tag)
+{
+  switch (L)
+    {
+    case L_FILE:
+      model_add (1, path, 'f', tag + 1);
+      break;
+    case L_DIR:
+      model_add (1, path, 'd', 0);
+      break;
+    case L_DIR_FULL:
+      model_add (1, path, 'd', 0);
+      add_in (1, path, "h", 'f', tag + 2);
+      break;
+    case L_DIR_DIR:
+      model_add (1, path, 'd', 0);
+      model_add (2, path, 'd', 0);
+      add_in (2, path, "h", 'f', tag + 3);
+      break;
+    case L_WHITEOUT_FILE:
+      model_add (1, path, 'w', 0);
+      model_add (2, path, 'f', tag + 4);
+      break;
+    }
+  switch (U)
+    {
+    case U_WHITEOUT:
+      model_add (0, path, 'w', 0);
+      break;
+    case U_FILE:
+      model_add (0, path, 'f', tag + 5);
+      break;
+    case U_DIR: case U_DIR_WH: case U_DIR_OPAQUE: case U_DIR_OPAQUE_WH:
+    case U_DIR_FULL:
+      model_add (0, path, 'd', 0);
+      if (U == U_DIR_WH || U == U_DIR_OPAQUE_WH)
+	add_in (0, path, "h", 'w', 0);
+      if (U == U_DIR_OPAQUE || U == U_DIR_OPAQUE_WH)
+	add_in (0, path, OVL_OPAQUE_NAME, 'f', 0);
+      if (U == U_DIR_FULL)
+	add_in (0, path, "g", 'f', tag + 6);
+      break;
+    }
+}
+
+/* ---- one run ---- */
+
+enum optype
+{
+  OP_UNLINK, OP_RMDIR, OP_CREATE, OP_CREATE_REPLACE, OP_MKDIR, OP_LINK,
+  OP_LINK_REPLACE, OP_COPYUP, OP_COPYUP_NODATA, OP_COPYUP_DETACHED,
+  OP_RENAME, OP_RENAME_EXCL, OP_MAX
+};
+
+static const char *const op_names[] =
+{
+  "unlink", "rmdir", "create", "create-replace", "mkdir", "link",
+  "link-replace", "copyup", "copyup-nodata", "copyup-detached", "rename",
+  "rename-excl",
+};
+
+struct run
+{
+  enum optype op;
+  int U, L;                   /* the slot p/n */
+  int U2, L2;                 /* rename: the target slot */
+  bool same_dir;              /* rename: target is p/m, else q/n */
+};
+
+static bool
+is_rename (const struct run *r)
+{
+  return r->op == OP_RENAME || r->op == OP_RENAME_EXCL;
+}
+
+static const char *
+dst_path (const struct run *r)
+{
+  return r->same_dir ? "p/m" : "q/n";
+}
+
+static struct txn_env env;
+
+/* Everything a run leaves for the checks.  Static: it must survive the
+   longjmp out of a crashed run.  */
+static struct
+{
+  error_t plan_err, run_err;
+  bool applicable, committed;
+  struct plan plan;
+  struct txn_args args;
+  struct upper_obj src_dir, dst_dir, src_obj;
+  struct layer_obj copy_from;
+  struct new_attrs attrs;
+  struct ovl_stat restore;
+} out;
+
+static void
+dir_layers (const char *path, struct layer_obj *layers, unsigned *n)
+{
+  *n = 0;
+  for (unsigned l = 0; l <= NLOWER; l++)
+    layers[(*n)++] = model_handle (model_find (l, path));
+}
+
+static void
+fill_dir_facts (struct slot *s)
+{
+  if (s->visible != V_DIR)
+    return;
+  struct view inside = { 0 };
+  view_walk (&inside, "", s->objs, s->nobjs);
+  s->dir_empty = inside.n == 0;
+  s->upper_bare = s->top_is_upper
+    && model.obj[s->objs[0].handle - 1].nent == 0;
+}
+
+/* The shell's part, without nodes: probe, plan, run.  */
+static void
+perform (const struct run *r, const struct view *v0)
+{
+  struct layer_obj layers[NLOWER + 1], layers2[NLOWER + 1];
+  struct slot src, dst;
+  unsigned n, n2;
+  bool rename = is_rename (r);
+  const char *dpath = rename && !r->same_dir ? "q" : "p";
+  const char *dname = rename && r->same_dir ? "m" : "n";
+
+  memset (&out, 0, sizeof out);
+  out.applicable = true;
+  dir_layers ("p", layers, &n);
+  if (slot_probe (layers, n, true, "n", &src))
+    abort ();
+  fill_dir_facts (&src);
+
+  const struct vent *seen = view_find (v0, "p/n");
+  enum verdict_kind want = !seen ? V_NEGATIVE : seen->kind == 'd' ? V_DIR
+    : V_NONDIR;
+  if (src.visible != want)
+    fail ("slot_probe says %d, merge.c says %d", src.visible, want);
+
+  out.src_dir.o = layers[0];
+  out.dst_dir.o = layers[0];
+  out.args.src_dir = &out.src_dir;
+  out.args.dst_dir = &out.dst_dir;
+  out.args.src_name = "n";
+  out.args.dst_name = dname;
+  out.args.src_path = "p";
+  out.args.dst_path = dpath;
+  out.attrs = (struct new_attrs) { .mode = 0640, .uid = 1000 };
+  out.args.attrs = &out.attrs;
+
+  switch (r->op)
+    {
+    case OP_UNLINK:
+      out.plan_err = plan_unlink (&src, &out.plan);
+      break;
+    case OP_RMDIR:
+      out.plan_err = plan_rmdir (&src, &out.plan);
+      break;
+    case OP_CREATE:
+    case OP_CREATE_REPLACE:
+      out.plan_err = plan_create (&src, false, r->op == OP_CREATE_REPLACE,
+				  &out.plan);
+      break;
+    case OP_MKDIR:
+      out.plan_err = plan_mkdir (&src, &out.plan);
+      break;
+    case OP_LINK:
+    case OP_LINK_REPLACE:
+      out.src_obj.o = model_handle (model_find (0, "p/src"));
+      out.args.src_obj = &out.src_obj;
+      out.plan_err = plan_create (&src, true, r->op == OP_LINK_REPLACE,
+				  &out.plan);
+      break;
+    case OP_COPYUP:
+    case OP_COPYUP_NODATA:
+    case OP_COPYUP_DETACHED:
+      {
+	const struct mobj *low;
+	if (src.visible == V_NEGATIVE || src.top_is_upper
+	    || (src.visible == V_DIR && r->op != OP_COPYUP))
+	  {
+	    out.applicable = false;
+	    break;
+	  }
+	low = &model.obj[src.objs[0].handle - 1];
+	out.attrs = (struct new_attrs)
+	  { .mode = low->mode, .uid = low->uid, .set_times = true };
+	out.copy_from = src.objs[0];
+	out.args.copy_from = &out.copy_from;
+	layer_stat (&out.src_dir.o, &out.restore);
+	out.args.restore = &out.restore;
+	plan_copyup (src.visible == V_DIR, r->op == OP_COPYUP,
+		     r->op == OP_COPYUP_DETACHED, &out.plan);
+	break;
+      }
+    case OP_RENAME:
+    case OP_RENAME_EXCL:
+      dir_layers (dpath, layers2, &n2);
+      if (slot_probe (layers2, n2, true, dname, &dst))
+	abort ();
+      fill_dir_facts (&dst);
+      out.dst_dir.o = layers2[0];
+      if (src.visible != V_NEGATIVE && src.top_is_upper)
+	{
+	  out.src_obj.o = src.objs[0];
+	  out.args.src_obj = &out.src_obj;
+	}
+      out.plan_err = plan_rename (&src, &dst, r->op == OP_RENAME_EXCL,
+				  &out.plan);
+      /* The handles stay good: the model never frees a named object
+	 behind a handle.  */
+      slot_release (&dst);
+      break;
+    default:
+      abort ();
+    }
+
+  /* The model's handles are plain numbers, so the slot's references
+     can go before the plan runs.  */
+  free (src.objs);
+
+  if (!out.applicable || out.plan_err)
+    return;
+  out.run_err = txn_run (&the_mut, &env, &out.plan, 0, out.plan.nsteps,
+			 &out.args, &out.committed);
+}
+
+static void
+mount (void)
+{
+  error_t err = txn_mount (&the_mut, &env, &(struct layer_obj)
+			   { model.root[0] + 1, 0 },
+			   &(struct layer_obj) { model.work + 1, 0 }, 7, NULL);
+  if (err)
+    {
+      fail ("mount: %s", strerror (err));
+      abort ();
+    }
+}
+
+static void
+setup (const struct run *r)
+{
+  struct view v;
+
+  model_reset (NLOWER);
+  for (unsigned l = 0; l <= NLOWER; l++)
+    {
+      model_add (l, "p", 'd', 0);
+      model_add (l, "q", 'd', 0);
+    }
+  model_add (0, "p/src", 'f', 77);
+  build_slot (r->U, r->L, "p/n", 100);
+  if (is_rename (r))
+    build_slot (r->U2, r->L2, dst_path (r), 200);
+  /* The trees are on disk; what the mount makes is as durable as its
+     own syncs made it.  */
+  model_settle ();
+  mount ();
+  model_nlog = 0;
+
+  /* The shell copies a lower file up before it renames it.  */
+  view_take (&v, 0);
+  if (is_rename (r) && model_find (0, "p/n") < 0 && view_find (&v, "p/n")
+      && view_find (&v, "p/n")->kind == 'f')
+    {
+      struct run copy = { .op = OP_COPYUP, .U = r->U, .L = r->L };
+      model_arm (MF_NONE, 0);
+      perform (&copy, &v);
+      if (out.run_err || !out.committed)
+	abort ();
+      model_settle ();
+      model.locked[model.root[0]] = model.locked[model.work] = true;
+    }
+}
+
+/* ---- what the operation must do, from the view alone ---- */
+
+static struct view v_low;       /* the lower layers alone */
+
+static bool
+dir_has_lower (const char *path)
+{
+  int up = model_find (0, path);
+  const struct vent *low = view_find (&v_low, path);
+  if (up < 0)
+    return true;
+  for (int i = 0; i < model.obj[up].nent; i++)
+    if (strcmp (model.obj[up].ent[i].name, OVL_OPAQUE_NAME) == 0)
+      return false;
+  return low && low->kind == 'd';
+}
+
+/* Returns the errno the operation must give, or 0 with *VN the view
+   after it.  *BOTH and *GONE are the two third states of a rename.  */
+static error_t
+expect (const struct run *r, const struct view *v0, struct view *vn,
+	struct view *both, struct view *gone)
+{
+  const struct vent *src = view_find (v0, "p/n"), *dst;
+  struct vent moved;
+
+  *vn = *both = *gone = *v0;
+  switch (r->op)
+    {
+    case OP_UNLINK:
+      if (!src)
+	return ENOENT;
+      if (src->kind == 'd')
+	return EISDIR;
+      view_remove (vn, "p/n");
+      return 0;
+    case OP_RMDIR:
+      if (!src)
+	return ENOENT;
+      if (src->kind != 'd')
+	return ENOTDIR;
+      if (view_has_children (v0, "p/n"))
+	return ENOTEMPTY;
+      view_remove (vn, "p/n");
+      return 0;
+    case OP_CREATE:
+    case OP_MKDIR:
+    case OP_LINK:
+      if (src)
+	return EEXIST;
+      /* Fall through.  */
+    case OP_CREATE_REPLACE:
+    case OP_LINK_REPLACE:
+      if (src && src->kind == 'd')
+	return EISDIR;
+      view_remove (vn, "p/n");
+      if (r->op == OP_LINK || r->op == OP_LINK_REPLACE)
+	view_add (vn, "p/n", 'f', 77, 0644, 0);
+      else
+	view_add (vn, "p/n", r->op == OP_MKDIR ? 'd' : 'f', 0, 0640, 1000);
+      return 0;
+    case OP_COPYUP:
+    case OP_COPYUP_NODATA:
+    case OP_COPYUP_DETACHED:
+      if (r->op == OP_COPYUP_NODATA)
+	for (int i = 0; i < vn->n; i++)
+	  if (strcmp (vn->e[i].path, "p/n") == 0)
+	    vn->e[i].data = 0;
+      return 0;
+    case OP_RENAME:
+    case OP_RENAME_EXCL:
+      dst = view_find (v0, dst_path (r));
+      if (!src)
+	return ENOENT;
+      if (r->op == OP_RENAME_EXCL && dst)
+	return EEXIST;
+      if (src->kind == 'd')
+	{
+	  if (dir_has_lower ("p/n"))
+	    return EXDEV;
+	  if (dst && dst->kind != 'd')
+	    return ENOTDIR;
+	  if (dst && view_has_children (v0, dst_path (r)))
+	    return ENOTEMPTY;
+	}
+      else if (dst && dst->kind == 'd')
+	return EISDIR;
+      moved = *src;
+      view_move (vn, "p/n", dst_path (r));
+      view_remove (gone, dst_path (r));
+      view_remove (both, dst_path (r));
+      if (moved.kind == 'f')
+	view_add (both, dst_path (r), 'f', moved.data, moved.mode, moved.uid);
+      return 0;
+    default:
+      abort ();
+    }
+}
+
+/* ---- the checks ---- */
+
+static struct view V0, VN, VBOTH, VGONE;
+static const char *new_path;    /* the object the operation makes new */
+
+static bool
+plan_has (enum step_view label)
+{
+  for (unsigned i = 0; i < out.plan.nsteps; i++)
+    if (out.plan.steps[i].after == label)
+      return true;
+  return false;
+}
+
+static bool
+legal (const struct view *v, bool lenient)
+{
+  return view_eq (v, &V0, NULL) || view_eq (v, &VN, lenient ? new_path : NULL)
+    || (plan_has (SV_BOTH_NAMES) && view_eq (v, &VBOTH, NULL))
+    || ((plan_has (SV_TARGET_GONE) || plan_has (SV_WINDOW))
+	&& view_eq (v, &VGONE, NULL));
+}
+
+static void
+complain (const char *what, const struct view *got)
+{
+  fail ("%s", what);
+  view_print ("old", &V0);
+  view_print ("new", &VN);
+  view_print ("got", got);
+  for (unsigned i = 0; i < out.plan.nsteps; i++)
+    fprintf (stderr, "  step %u: op %d after %d%s\n", i, out.plan.steps[i].op,
+	     out.plan.steps[i].after, i == out.plan.commit ? " (commit)" : "");
+}
+
+static void
+check_staging_clean (const char *when)
+{
+  if (model.obj[env.staging.o.handle - 1].nent != 0)
+    fail ("%s: the staging directory is not empty", when);
+  for (int i = 0; i < model.obj[model.work].nent; i++)
+    if (strcmp (model.obj[model.work].ent[i].name, OVL_GUARD_NAME) == 0)
+      fail ("%s: the guard is still there", when);
+}
+
+/* The view the label of the last finished step promises.  */
+static bool
+label_holds (const struct view *v, unsigned done)
+{
+  enum step_view label = done ? out.plan.steps[done - 1].after : SV_OLD;
+  switch (label)
+    {
+    case SV_OLD: return view_eq (v, &V0, NULL);
+    case SV_NEW: return view_eq (v, &VN, NULL);
+    case SV_BOTH_NAMES: return view_eq (v, &VBOTH, NULL);
+    case SV_TARGET_GONE: return view_eq (v, &VGONE, NULL);
+    case SV_WINDOW:
+      return view_eq (v, &V0, NULL) || view_eq (v, &VN, NULL)
+	|| view_eq (v, &VGONE, NULL);
+    }
+  return false;
+}
+
+/* The machine died and left BASE; now it dies again inside the
+   recovery, at each of its mutations, losing each subset of what the
+   recovery had not synced.  */
+static void
+check_m2_recovery (const struct model *base, unsigned at, uint32_t drop)
+{
+  static struct model stopped;
+  static struct mop log_stopped[MLOG_MAX];
+  struct view got;
+
+  for (volatile unsigned rec = 1;; rec++)
+    {
+      volatile bool finished = false;
+      unsigned nlog, loose;
+
+      model = *base;
+      model_nlog = 0;
+      model_arm (MF_CRASH, rec);
+      if (setjmp (model_crash_jmp) == 0)
+	{
+	  mount ();
+	  finished = true;
+	}
+      model_arm (MF_NONE, 0);
+      if (finished)
+	return;
+      stopped = model;
+      nlog = model_nlog;
+      memcpy (log_stopped, model_log, sizeof log_stopped);
+      loose = model_machine_died (base, 0);
+      for (uint32_t drop2 = 0; drop2 < 1u << loose; drop2++)
+	{
+	  model = stopped;
+	  model_nlog = nlog;
+	  memcpy (model_log, log_stopped, sizeof log_stopped);
+	  model_machine_died (base, drop2);
+	  mount ();
+	  view_take (&got, 0);
+	  n_m2_recovery++;
+	  if (!legal (&got, true))
+	    {
+	      char what[200];
+	      snprintf (what, sizeof what, "M2: machine dies before mutation "
+			"%u, lost set %#x; dies again before mutation %u of "
+			"the recovery, lost set %#x of %u", at,
+			(unsigned) drop, (unsigned) rec, (unsigned) drop2,
+			loose);
+	      complain (what, &got);
+	    }
+	}
+    }
+}
+
+static void
+check_run (const struct run *r)
+{
+  static struct model s0, crashed, m2base;
+  static struct mop log_saved[MLOG_MAX];
+  struct txn_env env0;
+  struct view got, after_m1;
+  unsigned total, nlog_saved;
+  static char ctx[160];
+  error_t want;
+
+  snprintf (ctx, sizeof ctx, "%s U=%d L=%d%s U2=%d L2=%d", op_names[r->op],
+	    r->U, r->L, is_rename (r) ? (r->same_dir ? " same-dir"
+					 : " cross-dir") : "", r->U2, r->L2);
+  context = ctx;
+
+  setup (r);
+  s0 = model;
+  env0 = env;
+  view_take (&V0, 0);
+  view_take (&v_low, 1);
+  want = expect (r, &V0, &VN, &VBOTH, &VGONE);
+  new_path = r->op == OP_CREATE || r->op == OP_CREATE_REPLACE
+    || r->op == OP_MKDIR ? "p/n" : NULL;
+
+  model_arm (MF_NONE, 0);
+  perform (r, &V0);
+  if (!out.applicable)
+    return;
+  if (out.plan_err != want)
+    {
+      fail ("plan gives %s, the view asks for %s", strerror (out.plan_err),
+	    strerror (want));
+      return;
+    }
+  if (want)
+    return;
+  n_runs++;
+  total = model_mutations ();
+  view_take (&got, 0);
+  if (out.run_err || !view_eq (&got, &VN, NULL)
+      || out.committed != (out.plan.commit < out.plan.nsteps))
+    {
+      complain ("the whole plan does not give the new view", &got);
+      return;
+    }
+  if (txn_recover (&the_mut, &env, NULL))
+    fail ("recovery after a finished plan fails");
+  view_take (&got, 0);
+  if (!view_eq (&got, &VN, NULL))
+    complain ("recovery after a finished plan changes the view", &got);
+  check_staging_clean ("after a finished plan");
+
+  for (unsigned at = 1; at <= total + 1; at++)
+    {
+      unsigned done;
+
+      model = s0;
+      env = env0;
+      model_nlog = 0;
+      model_arm (MF_CRASH, at);
+      if (setjmp (model_crash_jmp) == 0)
+	perform (r, &V0);
+      done = out.args.done;
+      model_arm (MF_NONE, 0);
+      crashed = model;
+      nlog_saved = model_nlog;
+      memcpy (log_saved, model_log, sizeof log_saved);
+
+      /* M1.  */
+      model_translator_died ();
+      mount ();
+      view_take (&after_m1, 0);
+      n_m1++;
+      if (!label_holds (&after_m1, done))
+	{
+	  char what[96];
+	  snprintf (what, sizeof what, "M1: translator dies before mutation "
+		    "%u (%u steps done): wrong view", at, done);
+	  complain (what, &after_m1);
+	}
+      check_staging_clean ("M1");
+      if (txn_recover (&the_mut, &env, NULL))
+	fail ("M1: a second recovery fails");
+      view_take (&got, 0);
+      if (!view_eq (&got, &after_m1, NULL))
+	complain ("M1: a second recovery changes the view", &got);
+
+      /* M1, and the recovery dies too.  */
+      for (volatile unsigned rec = 1;; rec++)
+	{
+	  volatile bool finished = false;
+	  model = crashed;
+	  model_nlog = nlog_saved;
+	  model_translator_died ();
+	  model_arm (MF_CRASH, rec);
+	  if (setjmp (model_crash_jmp) == 0)
+	    {
+	      mount ();
+	      finished = true;
+	    }
+	  model_arm (MF_NONE, 0);
+	  if (finished)
+	    break;
+	  model_translator_died ();
+	  mount ();
+	  view_take (&got, 0);
+	  n_m1_recovery++;
+	  if (!view_eq (&got, &after_m1, NULL))
+	    complain ("M1: recovery interrupted and run again gives another "
+		      "view", &got);
+	  check_staging_clean ("M1, recovery twice");
+	}
+
+      /* M2.  */
+      model = crashed;
+      model_nlog = nlog_saved;
+      memcpy (model_log, log_saved, sizeof log_saved);
+      unsigned loose = model_machine_died (&s0, 0);
+      if (loose > 14)
+	{
+	  fail ("M2: %u unsynced name changes, too many to enumerate", loose);
+	  continue;
+	}
+      for (uint32_t drop = 0; drop < 1u << loose; drop++)
+	{
+	  model = crashed;
+	  model_nlog = nlog_saved;
+	  memcpy (model_log, log_saved, sizeof log_saved);
+	  model_machine_died (&s0, drop);
+	  m2base = model;
+	  mount ();
+	  view_take (&got, 0);
+	  n_m2++;
+	  if (!legal (&got, true))
+	    {
+	      char what[96];
+	      snprintf (what, sizeof what, "M2: machine dies before mutation "
+			"%u, lost set %#x of %u", at, (unsigned) drop, loose);
+	      complain (what, &got);
+	    }
+	  check_m2_recovery (&m2base, at, drop);
+	}
+    }
+
+  for (int from = 0; from < 2; from++)
+    for (unsigned at = 1; at <= total; at++)
+      {
+	model = s0;
+	env = env0;
+	model_nlog = 0;
+	model_arm (from ? MF_FAIL_FROM : MF_FAIL, at);
+	perform (r, &V0);
+	model_arm (MF_NONE, 0);
+	n_fail++;
+	view_take (&got, 0);
+	if (!from)
+	  {
+	    bool ok = out.committed
+	      ? view_eq (&got, &VN, NULL)
+	      || (plan_has (SV_BOTH_NAMES) && view_eq (&got, &VBOTH, NULL))
+	      : view_eq (&got, &V0, NULL);
+	    if (env.failed)
+	      fail ("one failed mutation (%u) stops all writes", at);
+	    if (!ok)
+	      {
+		char what[96];
+		snprintf (what, sizeof what, "mutation %u fails (%s, "
+			  "committed %d): wrong view at once", at,
+			  strerror (out.run_err), out.committed);
+		complain (what, &got);
+	      }
+	  }
+	model_translator_died ();
+	mount ();
+	view_take (&got, 0);
+	if (!legal (&got, false))
+	  {
+	    char what[96];
+	    snprintf (what, sizeof what, "mutation %u%s fail%s: wrong view "
+		      "after the next mount", at, from ? " and all later" : "",
+		      from ? "" : "s");
+	    complain (what, &got);
+	  }
+	check_staging_clean ("after a failed plan and a mount");
+      }
+}
+
+/* ---- small pieces ---- */
+
+static void
+test_guard_record (void)
+{
+  struct guard_slot in[2], back[2];
+  char buf[2 * TXN_PATH_MAX];
+  unsigned n = 0;
+
+  context = "guard record";
+  memset (in, 0, sizeof in);
+  strcpy (in[0].path, "a/b c/\nd");
+  strcpy (in[0].name, "na\nme");
+  strcpy (in[1].path, "");
+  strcpy (in[1].name, "x");
+  size_t len = guard_encode (in, 2, buf, sizeof buf);
+  if (len == 0 || guard_decode (buf, len, back, &n) || n != 2
+      || strcmp (back[0].path, in[0].path) || strcmp (back[0].name, in[0].name)
+      || strcmp (back[1].path, "") || strcmp (back[1].name, "x"))
+    fail ("round trip");
+  for (size_t cut = 0; cut < len; cut++)
+    if (guard_decode (buf, cut, back, &n) == 0)
+      fail ("a record cut at %zu bytes is accepted", cut);
+  buf[len] = 'x';
+  if (guard_decode (buf, len + 1, back, &n) == 0)
+    fail ("trailing bytes are accepted");
+  static const char *const bad[] = { "", ".", "..", "a/b", OVL_OPAQUE_NAME };
+  for (unsigned i = 0; i < 5; i++)
+    {
+      strcpy (in[0].name, bad[i]);
+      len = guard_encode (in, 1, buf, sizeof buf);
+      if (len && guard_decode (buf, len, back, &n) == 0)
+	fail ("the name '%s' is accepted", bad[i]);
+    }
+
+  if (recover_decide (true, US_ABSENT) != GA_LINK_WHITEOUT
+      || recover_decide (false, US_ABSENT) != GA_NOTHING
+      || recover_decide (true, US_WHITEOUT) != GA_NOTHING
+      || recover_decide (true, US_NONDIR) != GA_NOTHING
+      || recover_decide (true, US_DIR) != GA_NOTHING
+      || recover_decide (true, US_DIR_OPAQUE) != GA_NOTHING)
+    fail ("recover_decide");
+}
+
+static void
+test_mount (void)
+{
+  struct txn_env second;
+  const char *what = "";
+  error_t err;
+
+  context = "mount";
+  model_reset (NLOWER);
+  mount ();
+  model_nlog = 0;
+  err = txn_mount (&the_mut, &second,
+		   &(struct layer_obj) { model.root[0] + 1, 0 },
+		   &(struct layer_obj) { model.work + 1, 0 }, 8, NULL);
+  if (err != EWOULDBLOCK)
+    fail ("a second overlay on the same upper gives %s", strerror (err));
+
+  /* The self-test states the primitive semantics the plans rely on;
+     the model must agree with what was measured in the guest.  */
+  err = txn_selftest (&the_mut, &env, &what);
+  if (err)
+    fail ("self-test: %s: %s", what, strerror (err));
+  model_nlog = 0;
+  check_staging_clean ("after the self-test");
+  if (model.obj[model.root[0]].nent != 0)
+    fail ("the self-test left something in upper");
+
+  /* A stray file in the staging directory is not ours to delete.  */
+  model_add (0, "p", 'd', 0);
+  struct mobj *staging = &model.obj[env.staging.o.handle - 1];
+  int stray = model_add (0, "p/stray", 'f', 5);
+  strcpy (staging->ent[staging->nent].name, "stray");
+  staging->ent[staging->nent++].obj = stray;
+  if (txn_recover (&the_mut, &env, NULL) || staging->nent != 1)
+    fail ("recovery removed a file it did not make");
+}
+
+int
+main (void)
+{
+  test_guard_record ();
+  test_mount ();
+
+  for (int op = 0; op < OP_RENAME; op++)
+    for (int U = 0; U < U_MAX; U++)
+      for (int L = 0; L < L_MAX; L++)
+	check_run (&(struct run) { .op = op, .U = U, .L = L });
+
+  for (int op = OP_RENAME; op < OP_MAX; op++)
+    for (int same = 0; same < 2; same++)
+      for (int U = 0; U < U_MAX; U++)
+	for (int L = 0; L < L_MAX; L++)
+	  for (int U2 = 0; U2 < U_MAX; U2++)
+	    for (int L2 = 0; L2 < L_MAX; L2++)
+	      check_run (&(struct run) { .op = op, .U = U, .L = L, .U2 = U2,
+					 .L2 = L2, .same_dir = same });
+
+  if (failures)
+    {
+      fprintf (stderr, "crash: %d failures\n", failures);
+      return 1;
+    }
+  printf ("crash: %lu plans run; M1 %lu prefixes, %lu interrupted "
+	  "recoveries; M2 %lu subsets, %lu subsets of an interrupted "
+	  "recovery; %lu injected failures: ok\n",
+	  n_runs, n_m1, n_m1_recovery, n_m2, n_m2_recovery, n_fail);
+  return 0;
+}

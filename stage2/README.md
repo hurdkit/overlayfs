@@ -1,13 +1,12 @@
 # Stage 2 sketches
 
 These headers are the design for writes: copy-up, whiteouts, rename and
-crash ordering. Nothing here is compiled. `DESIGN.md` explains them.
+crash ordering. Nothing here is compiled. `DESIGN.md` explains them. `txn.h` and the
+changing group of `layer.h` are implemented and live beside the sources.
 
 | File | What it will become |
 |---|---|
-| `txn.h` | Slots, plans, the executor and mount-time recovery (`txn_plan.c`, `txn_exec.c`) |
 | `copyup.h` | `copyup_ensure` and `copyup_ensure_dir` (`copyup.c`) |
-| `layer-changing.h` | The functions of `layer.h` that change the upper layer, each behind `layer_fault_gate` |
 | `node-mut.h` | The mutation lock and the node transitions of `node.h` |
 
 Stage 1 built the types these headers lean on (`struct netnode` with its

@@ -58,15 +58,24 @@ overlayfs.stats: $(SRCS) $(HDRS) $(STUBS)
 %.o: %.c $(HDRS) $(STUBS)
 	$(CC) $(CFLAGS) $(OVERLAYFS_CFLAGS) -c $< -o $@
 
-check: tests/check
+check: tests/check tests/crash
 	tests/check
+	tests/crash
 
 tests/check: tests/check.c $(PURE) overlayfs.h layer.h merge.h ino.h
 	$(HOSTCC) -std=gnu11 -Wall -Wextra -g -O1 -D_GNU_SOURCE \
 	    -fsanitize=address,undefined -I. tests/check.c $(PURE) -o $@
 
+# The planners and the executor against the in-memory layer.
+TXN = txn_plan.c txn_exec.c
+tests/crash: tests/crash.c tests/layer_model.c tests/layer_model.h $(TXN) \
+	     merge.c txn.h overlayfs.h layer.h merge.h
+	$(HOSTCC) -std=gnu11 -Wall -Wextra -g -O2 -D_GNU_SOURCE \
+	    -fsanitize=undefined -fno-sanitize-recover=undefined -I. \
+	    tests/crash.c tests/layer_model.c $(TXN) merge.c -o $@
+
 clean:
 	rm -f $(OBJS) $(STUBS) overlayfs overlayfs.static overlayfs.stats \
-	    tests/check
+	    tests/check tests/crash
 
 .PHONY: all check clean

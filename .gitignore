@@ -4,3 +4,4 @@
 /overlayfs.static
 /overlayfs.stats
 /tests/check
+/tests/crash
