@@ -1,0 +1,6 @@
+*.o
+*_S.h
+/overlayfs
+/overlayfs.static
+/overlayfs.stats
+/tests/check

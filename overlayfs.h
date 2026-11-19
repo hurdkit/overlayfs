@@ -1,0 +1,171 @@
+/* overlayfs.h - Shared types, module map and lock order.
+
+   Copyright (C) 2026 Free Software Foundation, Inc.
+
+   This file is part of the GNU Hurd.
+
+   The GNU Hurd is free software; you can redistribute it and/or modify it
+   under the terms of the GNU General Public License as published by
+   the Free Software Foundation; either version 2, or (at your option)
+   any later version.
+
+   The GNU Hurd is distributed in the hope that it will be useful, but
+   WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+   General Public License for more details.
+
+   You should have received a copy of the GNU General Public License
+   along with this program; if not, write to the Free Software
+   Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111, USA. */
+
+/* MODULE MAP
+   ==========
+
+   Pure modules (build for the host, no Hurd headers, no locks, no RPC):
+
+     merge.c     merge.h    The merge rules: per-layer probe results in,
+			    verdict out.  Directory name-set builder.
+			    Reserved-name predicate.
+     wire.c      layer.h    Parser for dir_readdir buffers (bytes in,
+			    validated entries out).
+     ino.c       ino.h      Inode number packing and the intern table.
+
+   The waist:
+
+     layer_hurd.c   layer.h   THE ONLY MODULE THAT SENDS AN RPC TO A LAYER.
+			      Owns every Mach port on a layer object.
+			      Checks every reply: retry type, st_dev,
+			      file type, dirent bounds, Mach errors.
+
+   Hurd shell (libnetfs-facing, thin):
+
+     node.c      node.h     struct netnode, the node cache, inode numbers,
+			    the retain ring, the lock-rank check.
+			    The only writer of netnode layer state.
+     lookup.c    (none)     netfs_attempt_lookup: one component, "..".
+			    libnetfs's own netfs_S_dir_lookup does the walk,
+			    symlinks, translators and retries.
+     readdir.c   open.h     netfs_S_dir_readdir and the per-open snapshot.
+     io.c        open.h     stat, read, readlink, permissions,
+			    netfs_S_io_map, netfs_S_file_set_size,
+			    netfs_S_ifsock_getsockaddr, statfs, and the
+			    mutators, which all return EROFS in stage 1.
+     main.c      (none)     argp, layer resolution before netfs_startup,
+			    mount checks, server loop.
+
+   Stage 2 adds txn_plan.c, txn_exec.c, copyup.c, mutate.c and
+   layer_model.c; their headers are in stage2/.
+
+   Call depth for any operation is at most three files:
+   shell (lookup.c / io.c / readdir.c) -> node.c -> layer_hurd.c.
+
+   LOCK ORDER
+   ==========
+
+   Acquire top to bottom.  A lock may be taken only while holding locks
+   that appear above it.
+
+   1. mut_lock        (stage 2) One global mutex.  Serialises every
+		      change to the upper and work namespaces, every node
+		      layer-state transition, every change of a node's
+		      parent or name, and the guard record.
+		      RULE M: it is acquired only through mut_enter (),
+		      which first drops the one node lock the caller may
+		      hold.  It is never acquired with a node lock held.
+
+   2. node locks      np->lock from libnetfs.  Protects nn_stat, the lazy
+		      io ports, and the layer state of that node as seen
+		      by I/O.  For a directory it also covers "what a name
+		      in this directory resolves to": a lookup holds it
+		      from the first probe to the cache insert.
+		      RULE N1: a thread without mut_lock holds at most
+		      one node lock.  It may wait for an RPC or for a leaf
+		      lock while holding it.  It never waits for another
+		      node lock or for mut_lock.
+		      RULE N2 (stage 2): a thread with mut_lock may hold
+		      several.  It takes them deeper-first: a node before
+		      its ancestors; unrelated nodes by depth, then
+		      address.  libnetfs itself takes a node and then its
+		      shadow root, an ancestor (libnetfs/release-peropen.c).
+		      "..": read np->nn->parent under np's lock, take a
+		      reference, unlock np, lock the parent.  Never both.
+		      A reference is never dropped with a node lock held,
+		      because the last drop locks the node dropped.
+
+   3. cu_lock         (stage 2) Leaf.  Copy-up busy flags.
+
+   4. cache_lock      Leaf.  The node index, the intern table, the
+		      retain ring.  No RPC and no other lock inside.
+
+   5. open_lock       Leaf.  The per-open side table.
+
+   No RPC is sent while holding a leaf lock.  RPCs are sent while holding
+   node locks.
+
+   Why this cannot deadlock in stage 1: nobody waits for a node lock
+   while holding one, except libnetfs's release_peropen, which takes a
+   node and then an ancestor and so cannot close a cycle on its own.
+
+   LOCK-RANK CHECK (every build): a thread-local count of the node locks
+   the overlay's own code holds.  node_lock asserts it is zero.  A
+   callback that libnetfs enters with a node locked calls
+   node_lock_adopt before it unlocks that node or locks another, and
+   node_lock_disown before it returns a node locked.  See node.h.  */
+
+#ifndef OVERLAYFS_H
+#define OVERLAYFS_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* Layer 0 is the upper directory (may be absent).  Layers 1..nlower are
+   the lower directories, leftmost on the command line first.  */
+#define OVL_UPPER 0
+#define OVL_MAX_LOWER 250
+
+/* The opaque-directory marker.  Hidden in every layer, never creatable
+   through the overlay.  */
+#define OVL_OPAQUE_NAME ".wh..wh..opq"
+
+#define OVL_NAME_MAX 255
+
+/* libnetfs copies a symlink target of st_size bytes onto its stack, so
+   a layer must not be able to claim a large one.  */
+#define OVL_SYMLINK_MAX 4096
+
+/* An inode number of the overlay.  Branded so that a layer's own inode
+   number cannot be passed where an overlay number is expected.  Only
+   ino_of makes one.  Never zero.  */
+typedef struct { uint64_t v; } ovl_ino_t;
+
+/* The parts of a layer's io_stat reply the overlay uses, after the
+   boundary checked them.  No Mach or glibc stat type crosses layer.h.  */
+struct ovl_stat
+{
+  uint64_t real_ino;          /* the layer's st_ino; never 0 */
+  uint32_t gen;
+  uint32_t mode;              /* type and permission bits; no S_ITRANS */
+  bool passive_trans;         /* the layer node has a passive record */
+  uint32_t nlink;
+  uint32_t uid, gid, author;
+  uint64_t size;
+  uint64_t rdev;
+  int64_t atime_s, mtime_s, ctime_s;
+  uint32_t atime_ns, mtime_ns, ctime_ns;
+  uint64_t blocks;
+  uint32_t blksize;
+  uint32_t flags;             /* st_flags, low 16 bits only */
+};
+
+/* Written once in main.c before the server loop.  */
+struct ovl_config
+{
+  unsigned nlower;            /* >= 1 */
+  bool have_upper;            /* layer 0 exists */
+  bool writable;              /* always false in stage 1 */
+  unsigned ino_shift;         /* bits used for the layer tag, see ino.h */
+};
+extern struct ovl_config ovl_config;
+
+#endif /* OVERLAYFS_H */
