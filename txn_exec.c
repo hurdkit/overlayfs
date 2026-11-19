@@ -726,9 +726,9 @@ run_step (struct mut *m, struct txn_env *env, const struct step *s,
       }
     case ST_GUARD_CLEAR:
       {
-	/* Left behind, the record lists slots this plan has filled.  */
 	error_t err = guard_remove (m, env);
-	a->guard_set = false;
+	if (!err)
+	  a->guard_set = false;
 	return err;
       }
     case ST_RESTORE_TIMES:
@@ -845,7 +845,14 @@ txn_run (struct mut *m, struct txn_env *env, const struct plan *p,
     err = ESTALE;
 
   if (i > p->commit)
-    return err;
+    {
+      /* The record stands for changes that may not be on disk, or it
+	 could not be removed for good.  The next plan with a guard would
+	 replace it, and later operations would make it stale.  */
+      if (a->guard_set)
+	env->failed = true;
+      return err;
+    }
 
   if (undo (m, env, p, first, i, a))
     env->failed = true;

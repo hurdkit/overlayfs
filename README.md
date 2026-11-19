@@ -66,7 +66,7 @@ inode numbering) with the address sanitizer and runs their tests, including
 runs the code that plans and executes every change to the upper directory
 against an in-memory filesystem, stops it before each step, and checks what
 the next mount shows. See [What a crash can leave](#what-a-crash-can-leave).
-`python3 tests/mutants.py` breaks that code in 28 places and checks that
+`python3 tests/mutants.py` breaks that code in 35 places and checks that
 the matrix notices each.
 
 `make overlayfs.stats` builds a binary that counts the RPCs it sends to the
@@ -205,22 +205,39 @@ point, the next mount shows one of:
 - the tree as it was before the operation, or
 - the tree as it is after it.
 
-No deleted name comes back, and no file is left without a name or with
-half its data. The overlay does not sync a plain create, unlink or rename,
-just as the filesystem underneath does not, so a power loss may undo the
-last few of those; use `fsync` or `sync` as on any filesystem. `fsync` on a
-file in the overlay reaches the upper file, and is enough to keep the data
-of a file that was copied up.
+No deleted name comes back, and no file is left with half its data. The
+overlay does not sync a plain create, unlink or rename, just as the
+filesystem underneath does not, so a power loss may undo the last few of
+those; use `fsync` or `sync` as on any filesystem. `fsync` on a file in the
+overlay reaches the upper file, and is enough to keep the data of a file
+that was copied up.
+
+There is one exception after a power loss, and the overlay has it from the
+upper filesystem. A rename from one directory to another, of a file or a
+directory that exists in no lower layer under its old name, is one rename
+in the upper filesystem. A filesystem that writes each directory on its
+own, as ext2fs does, can keep the new name and the old one, or lose both:
+then the file or the directory is gone, as it would be on that filesystem
+without an overlay. Sync the two directories, or the filesystem, after a
+rename you cannot afford to lose. A rename inside one directory, and the
+rename of a file whose old name exists in a lower layer, do not have this
+state.
 
 At mount the translator finishes or rolls back an operation that was
 interrupted, using the record in the work directory, and removes what it
 had staged there. It removes only what it can tell is its own; a file of
-yours found there is left, with a message.
+yours found there is left, with a message. After a power loss, check the
+upper filesystem (`fsck`) before you mount the overlay, as before any use
+of it. If the translator still finds a directory of the upper directory
+that also has a name in the work directory, which only a torn rename can
+leave, it says which, changes neither, and mounts read-only; mount again
+after the check.
 
 If a step fails in the middle (the upper filesystem is full, or gives an
 error), the translator undoes the steps before it. If an undo fails as
-well, it stops taking writes (`EROFS`) until it is mounted again, which
-runs the same recovery.
+well, or a step fails after the point of no return while the record in the
+work directory is still needed, it stops taking writes (`EROFS`) until it
+is mounted again, which runs the same recovery.
 
 `make check` proves these claims against a model of the upper filesystem,
 and hurdkit's fault sweep repeats them in a guest with
@@ -305,13 +322,19 @@ Not the same as Linux:
 On a Hurd x86_64 guest (QEMU, one processor), with the upper directory on
 ext2fs unless a row says otherwise.
 
-**Crash matrix, on the host** (`make check`, about two seconds). 2,050
+**Crash matrix, on the host** (`make check`, about twelve seconds). 2,050
 plans over 12 operations and 48 states of each name. Stopped before every
-layer mutation: 16,154 translator deaths, 65,827 interrupted recoveries,
-33,914 machine deaths with a subset of the unsynced changes lost, 318,936
-of those with a second death inside the recovery, and 28,208 injected
-failures. Every one ends in the tree before the operation or the tree
-after it.
+layer mutation and every sync: 26,274 translator deaths, 180,000
+interrupted recoveries, 122,458 machine deaths with a subset of the
+unsynced changes lost (each once with a rename between two directories
+whole or missing, once with its two halves lost separately), 1,324,439 of
+those with a second death inside the recovery, 48,448 injected failures,
+58,955 machine deaths after a failure that left the record in the work
+directory, and 39,752 after a recorded operation, one more operation on
+the same names and a lost removal of the record. Every one ends in the
+tree before the operation or the tree after it, or, for the one rename
+described under [What a crash can leave](#what-a-crash-can-leave), in what
+the upper filesystem's own rename leaves.
 
 **Against Linux 7.0 overlayfs, in the guest** (hurdkit's `make
 overlayfs-test`; every scenario is run on Linux and on the translator and

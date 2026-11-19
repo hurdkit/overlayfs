@@ -143,6 +143,13 @@ MUTANTS = [
      "txn_exec.c",
      "  if (!err)\n    err = layer_sync (&env->work.o, true);\n  return err;\n}",
      "  return err;\n}"),
+    ("a step that fails after the commit leaves the guard and lets "
+     "writes go on", "txn_exec.c",
+     "      if (a->guard_set)\n\tenv->failed = true;\n      return err;",
+     "      return err;"),
+    ("a guard that could not be removed counts as removed", "txn_exec.c",
+     "\tif (!err)\n\t  a->guard_set = false;\n\treturn err;",
+     "\ta->guard_set = false;\n\treturn err;"),
     ("the shared whiteout is not synced at mount", "txn_exec.c",
      "  if (!err)\n    err = layer_sync (&env->whiteout.o, true);\n", ""),
     ("the staging wipe deletes files it did not make", "txn_exec.c",

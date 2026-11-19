@@ -106,7 +106,11 @@
    would.  If that or an undo fails, the guard stays for the next mount
    and env->failed is set; the shell then refuses every write until the
    overlay is mounted again.  After the commit nothing is undone: the
-   error is returned and *COMMITTED tells the shell to follow the disk.  */
+   error is returned and *COMMITTED tells the shell to follow the disk.
+   If the guard is still set then (a sync of the window failed, or the
+   record could not be removed), it stays for the next mount and
+   env->failed is set as well: the record stands for changes that may
+   not be on disk, and the next plan with a guard would replace it.  */
 
 #ifndef OVL_TXN_H
 #define OVL_TXN_H
@@ -300,7 +304,8 @@ struct txn_env
   struct upper_obj whiteout, marker;
   uint64_t nonce;             /* in staging names; differs per mount */
   atomic_uint counter;
-  bool failed;                /* an undo failed: no more writes */
+  bool failed;                /* the guard was left for the next mount:
+				 no more writes */
 };
 
 /* Attributes for a new or copied object.  */

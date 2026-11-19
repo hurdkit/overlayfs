@@ -48,9 +48,12 @@
        back, syncs everything but the work directory, and lets the
        machine die: the record must not come back and be applied to
        slots that have moved on;
-     - fails each layer mutation in turn, and separately that one and
-       all after it, and requires a legal view at once (first case) and
-       after the next mount (both).
+     - fails each layer mutation and each sync in turn, and separately
+       that one and all after it, and requires a legal view at once
+       (first case) and after the next mount (both).  A single failure
+       must stop all writes exactly when it leaves the guard standing;
+       then one more plan with a guard is tried and the machine dies
+       with every subset lost.
 
    A view lists every visible path with its type, data and attributes,
    so "old or new" also means that no deleted lower name is back and no
@@ -70,7 +73,7 @@ static struct mut the_mut;
 
 static int failures;
 static unsigned long n_runs, n_m1, n_m1_recovery, n_m2, n_m2_recovery,
-  n_fail;
+  n_fail, n_after_fail;
 static const char *context = "";
 
 static void
@@ -559,6 +562,8 @@ setup (const struct run *r)
       model_add (l, "q", 'd', 0);
     }
   model_add (0, "p/src", 'f', 77);
+  /* Shows nothing; a mkdir over it is a plan with a guard.  */
+  model_add (0, "q/w", 'w', 0);
   build_slot (r->U, r->L, "p/n", 100);
   if (is_rename (r))
     build_slot (r->U2, r->L2, dst_path (r), 200);
@@ -842,6 +847,196 @@ check_m2_recovery (const struct run *r, const struct model *base, unsigned at,
     }
 }
 
+/* ---- a guard record that comes back ---- */
+
+/* What a user does next with the slots a guard named: gives the renamed
+   file its old name again as a second link, or renames it back.  These
+   are the states the rules of recovery act on.  */
+enum follow { F_LINK_BACK, F_RENAME_BACK, F_MAX };
+
+/* Returns false if the operation does not apply to the state.  */
+static bool
+follow_up (const struct run *r, enum follow f)
+{
+  struct layer_obj lp[NLOWER + 1], lq[NLOWER + 1];
+  static struct upper_obj dir_p, dir_q, obj;
+  static struct txn_args args;
+  const char *qpath = r->same_dir ? "p" : "q";
+  const char *qname = r->same_dir ? "m" : "n";
+  struct slot at_p, at_q;
+  struct plan plan;
+  unsigned n;
+  bool committed = false, ran = false;
+  error_t err;
+
+  dir_layers ("p", lp, &n);
+  if (slot_probe (lp, n, true, "n", &at_p))
+    abort ();
+  dir_layers (qpath, lq, &n);
+  if (slot_probe (lq, n, true, qname, &at_q))
+    abort ();
+  fill_dir_facts (&at_p);
+  fill_dir_facts (&at_q);
+  dir_p.o = lp[0];
+  dir_q.o = lq[0];
+  memset (&args, 0, sizeof args);
+  args.src_obj = &obj;
+
+  if (at_q.visible != V_NEGATIVE && at_q.top_is_upper)
+    {
+      obj.o = at_q.objs[0];
+      if (f == F_LINK_BACK)
+	{
+	  err = at_q.visible == V_NONDIR
+	    ? plan_create (&at_p, true, true, &plan) : EPERM;
+	  args.src_dir = args.dst_dir = &dir_p;
+	  args.src_name = args.dst_name = "n";
+	  args.src_path = args.dst_path = "p";
+	}
+      else
+	{
+	  err = plan_rename (&at_q, &at_p, false, &plan);
+	  args.src_dir = &dir_q;
+	  args.dst_dir = &dir_p;
+	  args.src_name = qname;
+	  args.dst_name = "n";
+	  args.src_path = qpath;
+	  args.dst_path = "p";
+	}
+      if (!err)
+	{
+	  err = txn_run (&the_mut, &env, &plan, 0, plan.nsteps, &args,
+			 &committed);
+	  ran = !err;
+	}
+    }
+  free (at_p.objs);
+  free (at_q.objs);
+  return ran;
+}
+
+/* The user synced everything they touched; nobody synced the work
+   directory.  */
+static void
+sync_all_but_work (void)
+{
+  for (unsigned k = 0; k < model_nlog; k++)
+    {
+      if (model_log[k].dir != model.work)
+	model_log[k].dir_synced = true;
+      if (model_log[k].dir2 != model.work)
+	model_log[k].dir2_synced = true;
+    }
+  for (int i = 0; i < MOBJ_MAX; i++)
+    {
+      model.obj[i].data_durable = model.obj[i].attr_durable = true;
+      model.obj[i].kind_volatile = false;
+    }
+}
+
+static unsigned long n_stale;
+
+/* The machine dies now and loses every change that is not durable.
+   BASE is the state the log starts from.  The view must stay.  */
+static void
+stale_guard_crash (const struct model *base, const char *what)
+{
+  static struct model live;
+  static struct mop log_live[MLOG_MAX];
+  struct view before, got;
+  unsigned nlog;
+
+  view_take (&before, 0);
+  sync_all_but_work ();
+  live = model;
+  nlog = model_nlog;
+  memcpy (log_live, model_log, sizeof log_live);
+  for (int torn = 0; torn < 2; torn++)
+    {
+      model = live;
+      model_nlog = nlog;
+      memcpy (model_log, log_live, sizeof log_live);
+      model_torn_renames = torn;
+      model_machine_died (base, ~0u);
+      mount ();
+      view_take (&got, 0);
+      n_stale++;
+      if (!view_eq (&got, &before, NULL))
+	{
+	  fail ("%s", what);
+	  view_print ("before the crash", &before);
+	  view_print ("after the mount", &got);
+	}
+    }
+}
+
+/* A step failed after the commit and the guard record still stands for
+   changes that may not be on disk.  The next plan with a guard would
+   replace the record: try one, a mkdir over the whiteout q/w, and then
+   let the machine die.  The first operation's slots must still come
+   out old or new.  */
+static void
+check_after_failure (const struct run *r, const struct model *s0)
+{
+  static struct model live;
+  static struct mop log_live[MLOG_MAX];
+  static struct upper_obj dir_q;
+  static struct txn_args args;
+  static struct new_attrs attrs = { .mode = 0755 };
+  struct layer_obj lq[NLOWER + 1];
+  struct slot at_w;
+  struct plan plan;
+  struct view got;
+  unsigned n, nlog;
+  bool committed = false;
+
+  dir_layers ("q", lq, &n);
+  if (slot_probe (lq, n, true, "w", &at_w) || plan_mkdir (&at_w, &plan))
+    abort ();
+  free (at_w.objs);
+  dir_q.o = lq[0];
+  memset (&args, 0, sizeof args);
+  args.src_dir = args.dst_dir = &dir_q;
+  args.src_name = args.dst_name = "w";
+  args.src_path = args.dst_path = "q";
+  args.attrs = &attrs;
+  (void) txn_run (&the_mut, &env, &plan, 0, plan.nsteps, &args, &committed);
+
+  live = model;
+  nlog = model_nlog;
+  memcpy (log_live, model_log, sizeof log_live);
+  for (int torn = 0; torn < 2; torn++)
+    {
+      model_torn_renames = torn;
+      unsigned loose = model_machine_died (s0, 0);
+      if (loose > 16)
+	{
+	  fail ("after a failed step: %u unsynced name changes", loose);
+	  continue;
+	}
+      for (uint32_t drop = 0; drop < 1u << loose; drop++)
+	{
+	  model = live;
+	  model_nlog = nlog;
+	  memcpy (model_log, log_live, sizeof log_live);
+	  model_machine_died (s0, drop);
+	  mount ();
+	  view_take (&got, 0);
+	  view_remove (&got, "q/w");
+	  n_after_fail++;
+	  if (!legal (&got, true) && !rename_torn (&got, r))
+	    {
+	      char what[160];
+	      snprintf (what, sizeof what, "a step failed after the commit and "
+			"left the guard; one more plan with a guard %s; the "
+			"machine dies, lost set %#x of %u", committed
+			? "ran" : "was refused", (unsigned) drop, loose);
+	      complain (what, &got);
+	    }
+	}
+    }
+}
+
 static void
 check_run (const struct run *r)
 {
@@ -1016,8 +1211,12 @@ check_run (const struct run *r)
 	if (!from)
 	  {
 	    bool ok = view_eq (&got, out.committed ? &VN : &V0, NULL);
-	    if (env.failed)
-	      fail ("one failed mutation (%u) stops all writes", at);
+	    /* One failure stops all writes exactly when it leaves the
+	       guard standing.  */
+	    if (env.failed != (out.run_err && out.args.guard_set))
+	      fail ("mutation %u fails (%s), guard %s: writes %s", at,
+		    strerror (out.run_err), out.args.guard_set ? "left"
+		    : "not left", env.failed ? "stopped" : "go on");
 	    if (!ok)
 	      {
 		char what[96];
@@ -1025,6 +1224,31 @@ check_run (const struct run *r)
 			  "committed %d): wrong view at once", at,
 			  strerror (out.run_err), out.committed);
 		complain (what, &got);
+	      }
+	    if (out.run_err && out.committed)
+	      {
+		static struct model failed_at;
+		static struct mop log_failed[MLOG_MAX];
+		struct txn_env env_failed = env;
+		unsigned nlog_failed = model_nlog;
+
+		failed_at = model;
+		memcpy (log_failed, model_log, sizeof log_failed);
+		if (out.args.guard_set)
+		  check_after_failure (r, &s0);
+		/* Where writes go on, a record the failure left behind
+		   must not meet slots that have moved on.  */
+		for (int f = 0; f <= F_MAX; f++)
+		  {
+		    model = failed_at;
+		    env = env_failed;
+		    model_nlog = nlog_failed;
+		    memcpy (model_log, log_failed, sizeof log_failed);
+		    if (f < F_MAX && follow_up (r, f))
+		      stale_guard_crash (&s0, "a step failed after the commit, "
+					 "the user went on, the machine died: "
+					 "the view changed");
+		  }
 	      }
 	  }
 	model_translator_died ();
@@ -1040,129 +1264,6 @@ check_run (const struct run *r)
 	  }
 	check_staging_clean ("after a failed plan and a mount");
       }
-}
-
-/* ---- a guard record that comes back ---- */
-
-/* What a user does next with the slots a guard named: gives the renamed
-   file its old name again as a second link, or renames it back.  These
-   are the states the rules of recovery act on.  */
-enum follow { F_LINK_BACK, F_RENAME_BACK, F_MAX };
-
-/* Returns false if the operation does not apply to the state.  */
-static bool
-follow_up (const struct run *r, enum follow f)
-{
-  struct layer_obj lp[NLOWER + 1], lq[NLOWER + 1];
-  static struct upper_obj dir_p, dir_q, obj;
-  static struct txn_args args;
-  const char *qpath = r->same_dir ? "p" : "q";
-  const char *qname = r->same_dir ? "m" : "n";
-  struct slot at_p, at_q;
-  struct plan plan;
-  unsigned n;
-  bool committed = false, ran = false;
-  error_t err;
-
-  dir_layers ("p", lp, &n);
-  if (slot_probe (lp, n, true, "n", &at_p))
-    abort ();
-  dir_layers (qpath, lq, &n);
-  if (slot_probe (lq, n, true, qname, &at_q))
-    abort ();
-  fill_dir_facts (&at_p);
-  fill_dir_facts (&at_q);
-  dir_p.o = lp[0];
-  dir_q.o = lq[0];
-  memset (&args, 0, sizeof args);
-  args.src_obj = &obj;
-
-  if (at_q.visible != V_NEGATIVE && at_q.top_is_upper)
-    {
-      obj.o = at_q.objs[0];
-      if (f == F_LINK_BACK)
-	{
-	  err = at_q.visible == V_NONDIR
-	    ? plan_create (&at_p, true, true, &plan) : EPERM;
-	  args.src_dir = args.dst_dir = &dir_p;
-	  args.src_name = args.dst_name = "n";
-	  args.src_path = args.dst_path = "p";
-	}
-      else
-	{
-	  err = plan_rename (&at_q, &at_p, false, &plan);
-	  args.src_dir = &dir_q;
-	  args.dst_dir = &dir_p;
-	  args.src_name = qname;
-	  args.dst_name = "n";
-	  args.src_path = qpath;
-	  args.dst_path = "p";
-	}
-      if (!err)
-	{
-	  err = txn_run (&the_mut, &env, &plan, 0, plan.nsteps, &args,
-			 &committed);
-	  ran = !err;
-	}
-    }
-  free (at_p.objs);
-  free (at_q.objs);
-  return ran;
-}
-
-/* The user synced everything they touched; nobody synced the work
-   directory.  */
-static void
-sync_all_but_work (void)
-{
-  for (unsigned k = 0; k < model_nlog; k++)
-    {
-      if (model_log[k].dir != model.work)
-	model_log[k].dir_synced = true;
-      if (model_log[k].dir2 != model.work)
-	model_log[k].dir2_synced = true;
-    }
-  for (int i = 0; i < MOBJ_MAX; i++)
-    {
-      model.obj[i].data_durable = model.obj[i].attr_durable = true;
-      model.obj[i].kind_volatile = false;
-    }
-}
-
-static unsigned long n_stale;
-
-/* The machine dies now and loses every change that is not durable.
-   BASE is the state the log starts from.  The view must stay.  */
-static void
-stale_guard_crash (const struct model *base, const char *what)
-{
-  static struct model live;
-  static struct mop log_live[MLOG_MAX];
-  struct view before, got;
-  unsigned nlog;
-
-  view_take (&before, 0);
-  sync_all_but_work ();
-  live = model;
-  nlog = model_nlog;
-  memcpy (log_live, model_log, sizeof log_live);
-  for (int torn = 0; torn < 2; torn++)
-    {
-      model = live;
-      model_nlog = nlog;
-      memcpy (model_log, log_live, sizeof log_live);
-      model_torn_renames = torn;
-      model_machine_died (base, ~0u);
-      mount ();
-      view_take (&got, 0);
-      n_stale++;
-      if (!view_eq (&got, &before, NULL))
-	{
-	  fail ("%s", what);
-	  view_print ("before the crash", &before);
-	  view_print ("after the mount", &got);
-	}
-    }
 }
 
 /* A plan with a guard ends, or dies and is recovered; the user goes on;
@@ -1355,8 +1456,10 @@ main (void)
     }
   printf ("crash: %lu plans run; M1 %lu prefixes, %lu interrupted "
 	  "recoveries; M2 %lu subsets, %lu subsets of an interrupted "
-	  "recovery; %lu injected failures; %lu crashes after a guarded plan "
-	  "and one more operation: ok\n",
-	  n_runs, n_m1, n_m1_recovery, n_m2, n_m2_recovery, n_fail, n_stale);
+	  "recovery; %lu injected failures, %lu crashes after one that left "
+	  "the guard; %lu crashes after a guarded plan and one more "
+	  "operation: ok\n",
+	  n_runs, n_m1, n_m1_recovery, n_m2, n_m2_recovery, n_fail,
+	  n_after_fail, n_stale);
   return 0;
 }

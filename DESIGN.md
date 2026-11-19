@@ -648,7 +648,12 @@ the source name.
 links and whiteout unlinks, newest first, and removes the guard; the client
 gets the error and the old view. If an undo fails it leaves the guard for the
 next mount and refuses every write until then (`EROFS`). After the commit
-nothing is undone; the error is returned and the nodes follow the disk. A
+nothing is undone; the error is returned and the nodes follow the disk. If
+the guard is still set at that point, because a sync of the window failed
+or the record could not be removed, it stays and the overlay refuses every
+write until the next mount, too: the record stands for changes that may not
+be on disk, and the next plan with a guard would have replaced it (review
+finding A3). A
 layer answer that means the slot is not what the planner saw (`EEXIST`,
 `ENOENT`, `ENOTDIR`, `EISDIR`, `ENOTEMPTY`) is `ESTALE`.
 
@@ -707,14 +712,20 @@ is the only writer of node layer state.
    (8 things upper can hold at the name, 6 things the two lowers can), 2,050
    plans run. For each: the view before is taken with `merge.c`, and the
    view after is worked out from the view alone, not from the plan. Then the
-   plan is stopped before every layer mutation: the translator dies and the
-   next mount must show the view the last finished step's label names
-   (16,154 cases); the recovery is interrupted too and run again (65,827);
-   the machine dies with every subset of the unsynced name changes missing
-   (33,914), and again inside the recovery (318,936); each mutation is made
-   to fail, alone and with all later ones (28,208). It takes about two
-   seconds. `tests/mutants.py` breaks the planners and the executor in 28
-   places, one at a time, and requires the matrix to fail each time.
+   plan is stopped before every layer mutation and every sync: the
+   translator dies and the next mount must show the view the last finished
+   step's label names (26,274 cases); the recovery is interrupted too and
+   run again (180,000); the machine dies with every subset of the unsynced
+   name changes missing, once with a rename between two directories whole
+   or missing and once with its halves lost separately (122,458), and again
+   inside the recovery (1,324,439); each mutation and each sync is made to
+   fail, alone and with all later ones (48,448), and where a single failure
+   leaves the guard, one more guarded plan is tried and the machine dies
+   (58,955); a guarded plan ends or is recovered, the user links the
+   renamed file back or renames it back, and the machine dies with the
+   work directory unsynced (39,752). It takes about twelve seconds.
+   `tests/mutants.py` breaks the planners and the executor in 35 places,
+   one at a time, and requires the matrix to fail each time.
    The model is the weak part of this seam, so the next two exist.
 3. **Guest fault build.** `overlayfs-fault.static` is the same source with
    `-DOVL_FAULT`, which turns `layer_fault_gate` from an empty inline into a
@@ -894,6 +905,7 @@ brief.
 | Guard removal, again | `unlink` | `unlink`, then a sync of the work directory | Review finding A2b: a record that a machine crash brought back was applied to slots that later operations had changed. |
 | Guard publish | `link` | written, synced, `link` with replace, work directory synced | A guard left by a plan that could not remove it describes a state that plan has left behind, so replacing it loses nothing. |
 | Guard record | a list of slots that must not be absent | also "a rename from the first slot to the second is under way" | Missed: the sketch named a third state for a file rename (both names) and one for a directory rename (target gone). The guest test accepts only the old view or the new one, and with the rename recorded recovery can finish it. |
+| A failure after the commit | the error is returned | with the guard still set: the guard stays and writes stop until the next mount | Review finding A3: a failed sync left the guard in charge of unsynced changes, and the next guarded plan replaced it. |
 | Undo | renames and whiteout unlinks | also a link into a free slot; a step that fails after a link that replaced a file is tried once more instead | A replaced file cannot be put back, so the only way from there is forward, as recovery goes. |
 | Directory rename onto an empty directory | the rename replaces it | the target is moved to staging first whenever a later step can fail | Sketch wrong: the undo could not put a replaced directory back. Found by fault injection in the matrix. |
 | File rename with a lower source name | two links | a guard, two links with a sync of the target directory between them, a sync of the source directory | Under M2 the whiteout could survive and the new name not: the only name of the file lost. The guard turns "both names" after a crash into the new view. |
