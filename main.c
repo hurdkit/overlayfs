@@ -28,6 +28,7 @@
 #include <error.h>
 #include <fcntl.h>
 #include <hurd.h>
+#include <malloc.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -183,6 +184,10 @@ print_counters (void)
 	   atomic_load (&ovl_counters[OVL_C_##name]));
   OVL_COUNTERS (X)
 #undef X
+  /* Memory still allocated: equal after a short and a long run of the
+     same work if nothing leaks.  */
+  fprintf (stderr, "overlayfs.stats: malloc_in_use_bytes %zu\n",
+	   mallinfo2 ().uordblks);
 }
 #endif
 

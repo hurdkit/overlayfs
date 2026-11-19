@@ -362,6 +362,7 @@ node_get (struct node *dir, const char *name, struct merge *m,
   ovl_ino_t ino;
   error_t err;
 
+  *stale = NULL;
   err = ino_of (top_layer, st->real_ino, &ino);
   if (!err && has_parent && !(name_copy = strdup (name)))
     err = ENOMEM;
@@ -371,7 +372,6 @@ node_get (struct node *dir, const char *name, struct merge *m,
       return err;
     }
 
-  *stale = NULL;
   pthread_mutex_lock (&cache_lock);
   np = upper ? find_upper (hash, st->real_ino) : find_lower (hash, dir, name);
   if (np && (np->nn->ifmt != ifmt || np->nn->ino.v != ino.v
