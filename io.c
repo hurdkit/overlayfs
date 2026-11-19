@@ -228,8 +228,11 @@ netfs_S_file_set_size (struct protid *user, off_t size)
 {
   if (!user)
     return EOPNOTSUPP;
-  if (size < 0 || !(user->po->openstat & O_WRITE))
+  if (size < 0)
     return EINVAL;
+  /* open (O_RDONLY | O_TRUNC) arrives here on a port without O_WRITE.
+     Linux answers EROFS for it on a read-only overlay, so the read-only
+     answer comes before the open-mode check.  */
   return EROFS;
 }
 
