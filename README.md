@@ -300,6 +300,41 @@ Not the same as Linux:
 - **Locks** taken through the overlay are not seen by programs that open
   the layers directly.
 
+## What was measured
+
+On a Hurd x86_64 guest (QEMU, one processor), with the upper directory on
+ext2fs unless a row says otherwise.
+
+**Crash matrix, on the host** (`make check`, about two seconds). 2,050
+plans over 12 operations and 48 states of each name. Stopped before every
+layer mutation: 16,154 translator deaths, 65,827 interrupted recoveries,
+33,914 machine deaths with a subset of the unsynced changes lost, 318,936
+of those with a second death inside the recovery, and 28,208 injected
+failures. Every one ends in the tree before the operation or the tree
+after it.
+
+**Cost of a copy-up.** A 100 MiB file from a squashfs lower:
+
+| Upper | `cp` of the file | `cp`, then `fsync` | Copy-up on open |
+|---|---|---|---|
+| ext2fs | 0.44 s | 6.8 s | 7.2 s |
+| tmpfs | 0.25 s | | 0.20 s |
+
+The copy itself takes 0.47 s; the other 6.8 s is the upper filesystem
+writing the file out, which the overlay asks for before it gives the copy
+its name. That sync is the limit, and it is what makes a crash unable to
+leave half a file.
+
+**Cost of a create and an unlink.** 1,000 empty files, median of seven
+rounds: 0.37 s to create and 0.35 s to unlink through the overlay, against
+0.29 s and 0.29 s in a bare ext2fs directory. The difference is the
+overlay's extra RPCs per file: a probe of each layer, and the owner, mode
+and author of the new file set one by one before it is linked.
+
+**Memory.** After 4,000 mixed operations (create, rename, unlink, mkdir,
+rmdir, symlink) the translator had 22,984 bytes allocated at exit; after
+100,000 it had 25,144.
+
 ## Source layout
 
 `overlayfs.h` holds the module map, the lock order, and what each libnetfs

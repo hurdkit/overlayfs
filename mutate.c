@@ -287,6 +287,10 @@ one_slot (enum one_op op, struct iouser *user, struct node *dir,
       return err;
     }
 
+  /* A link over another name of the same file changes nothing.  */
+  if (op == ONE_LINK && replace && ms.child == file)
+    goto out;
+
   if (op == ONE_RMDIR)
     err = mslot_dir_facts (&ms);
   if (!err)

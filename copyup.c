@@ -252,6 +252,11 @@ copyup_file (struct node *np, enum copyup_data data)
   if (!err)
     {
       attrs_of (&lst, argz, argz_len, &attrs);
+      /* A file copied up to be truncated is a changed file from the
+	 moment it has its name: it keeps the time of the copy, not the
+	 lower file's.  The client's own time update may never come.  */
+      if (data == COPYUP_NO_DATA && S_ISREG (lst.mode))
+	attrs.set_times = false;
       plan_copyup (false, data == COPYUP_DATA && S_ISREG (lst.mode), false,
 		   &plan);
       args.copy_from = &lower;
