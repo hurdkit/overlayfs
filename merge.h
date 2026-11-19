@@ -85,12 +85,18 @@ void merge_release (struct merge *m);                  /* drop all refs */
    owns its name too and is dropped at seal, which is how it hides the
    same name in deeper layers.  Reserved names are dropped on entry.
 
-   MEMORY: about 40 bytes plus the name per entry, charged against one
-   global budget.  Past it the add fails with ENOMEM.  A hostile layer
-   cannot make the overlay allocate without limit.  */
+   MEMORY: about 40 bytes plus the name per entry.  What a snapshot
+   allocates is charged against one global budget, and an empty
+   snapshot is charged nothing.  Past the budget the add fails with
+   ENOMEM.  A hostile layer cannot make the overlay allocate without
+   limit.  */
 struct dirsnap;
 
 extern size_t dirsnap_budget_bytes;     /* default 256 MiB */
+size_t dirsnap_charged_bytes (void);
+
+/* Key of the name hash.  The translator sets it once at mount.  */
+extern uint64_t dirsnap_hash_seed;
 
 struct dirsnap_ent
 {

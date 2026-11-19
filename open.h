@@ -45,6 +45,11 @@ struct ovl_open
   struct peropen *po;
   struct ovl_open *next;
 
+  /* Serialises the calls on this open that use the fields below.  Taken
+     with no node lock held; the node lock may be taken inside it.  The
+     destroy hook needs no lock: the open has no user left.  */
+  pthread_mutex_t lock;
+
   /* io_map port.  Valid while map_gen equals the node's gen.  After a
      copy-up the next io_map reopens it on the upper file.  A mapping
      made earlier stays on the lower file, as on Linux.  */
@@ -60,9 +65,22 @@ struct ovl_open
   struct dirsnap *snap;
 };
 
-/* Return the state for PO, making it if needed.  The node of PO is
-   locked by the caller; that lock also serialises use of the entry.  */
+/* Return the state for PO, making it if needed.  The caller holds no
+   node lock and locks ST->lock before it uses the entry.  */
 error_t open_state (struct peropen *po, struct ovl_open **st);
+
+/* The merged listing of a directory made of the N layer directories
+   LAYERS, top first, sealed.  The caller holds no node lock; a slow
+   layer then blocks only this call.  Readdir and the emptiness test of
+   rmdir and rename share it, so they agree on what is visible.  */
+error_t open_build_snapshot (const struct layer_obj *layers, unsigned n,
+			     struct dirsnap **snap);
+
+/* Copy the layer directories of locked directory NP, each with its own
+   reference, for open_build_snapshot.  Free with open_put_layers.  */
+error_t open_get_layers (struct node *np, struct layer_obj **layers,
+			 unsigned *n);
+void open_put_layers (struct layer_obj *layers, unsigned n);
 
 /* Install netfs_peropen_destroy_hook.  */
 void open_init (void);

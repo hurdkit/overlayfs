@@ -53,6 +53,7 @@ open_state (struct peropen *po, struct ovl_open **out)
   if (!st && (st = calloc (1, sizeof *st)))
     {
       st->po = po;
+      pthread_mutex_init (&st->lock, NULL);
       st->next = *open_bucket (po);
       *open_bucket (po) = st;
     }
@@ -79,6 +80,7 @@ open_destroy (struct peropen *po)
     {
       layer_io_close (&st->map_io);
       dirsnap_free (st->snap);
+      pthread_mutex_destroy (&st->lock);
       free (st);
     }
 }
@@ -146,17 +148,18 @@ build_entry (void *ctx, const struct layer_dirent *ent)
 }
 
 /* Every directory goes through this, merged or not, so a whiteout is
-   hidden from listings wherever lookup hides it.  NP locked.  */
-static error_t
-build_snapshot (struct node *np, struct dirsnap **out)
+   hidden from listings wherever lookup hides it.  */
+error_t
+open_build_snapshot (const struct layer_obj *layers, unsigned n,
+		     struct dirsnap **out)
 {
   struct build b;
   error_t err = dirsnap_new (&b.snap);
 
-  for (unsigned i = 0; !err && i < node_nlayers (np); i++)
+  for (unsigned i = 0; !err && i < n; i++)
     {
       struct layer_io io;
-      b.dir = node_layer_dir (np, i);
+      b.dir = &layers[i];
       err = layer_io_open (b.dir, O_READ, &io);
       if (!err)
 	{
@@ -172,6 +175,31 @@ build_snapshot (struct node *np, struct dirsnap **out)
   dirsnap_seal (b.snap);
   *out = b.snap;
   return 0;
+}
+
+error_t
+open_get_layers (struct node *np, struct layer_obj **out, unsigned *n)
+{
+  unsigned count = node_nlayers (np);
+  struct layer_obj *layers = calloc (count, sizeof *layers);
+  if (!layers)
+    return ENOMEM;
+  for (unsigned i = 0; i < count; i++)
+    {
+      layers[i] = *node_layer_dir (np, i);
+      layer_ref (&layers[i]);
+    }
+  *out = layers;
+  *n = count;
+  return 0;
+}
+
+void
+open_put_layers (struct layer_obj *layers, unsigned n)
+{
+  for (unsigned i = 0; i < n; i++)
+    layer_put (&layers[i]);
+  free (layers);
 }
 
 /* ---- emitting records ---- */
@@ -194,15 +222,14 @@ struct record
 };
 
 static error_t
-record_at (struct node *np, const struct dirsnap *snap, size_t index,
-	   struct record *r)
+record_at (const uint64_t dot_ino[2], const struct dirsnap *snap,
+	   size_t index, struct record *r)
 {
   ovl_ino_t ino;
 
   if (index < 2)
     {
-      struct node *of = index == 1 && np->nn->parent ? np->nn->parent : np;
-      *r = (struct record) { "..", index + 1, of->nn->ino.v, DT_DIR };
+      *r = (struct record) { "..", index + 1, dot_ino[index], DT_DIR };
       return 0;
     }
   const struct dirsnap_ent *e = dirsnap_at (snap, index - 2);
@@ -218,27 +245,48 @@ netfs_S_dir_readdir (struct protid *user, data_t *data,
 		     boolean_t *data_dealloc, int entry, int nentries,
 		     vm_size_t bufsiz, int *amt)
 {
+  struct layer_obj *layers = NULL;
+  unsigned nlayers = 0;
+  uint64_t dot_ino[2];
   struct ovl_open *st;
   struct node *np;
-  error_t err = 0;
+  error_t err;
 
   if (!user)
     return EOPNOTSUPP;
   np = user->po->np;
-  node_lock (np);
+  err = open_state (user->po, &st);
+  if (err)
+    return err;
+  pthread_mutex_lock (&st->lock);
 
+  /* The node lock covers the checks and the copy of the layer handles
+     only.  The listing is built from the copies with no lock, so a slow
+     layer does not hold up lookups in this directory.  */
+  node_lock (np);
   if (!(user->po->openstat & O_READ))
     err = EBADF;
   else if (!node_is_dir (np))
     err = ENOTDIR;
   else if (entry < 0)
     err = EINVAL;
+  else if (np->nn->detached)
+    err = ENOENT;
   if (!err)
-    err = open_state (user->po, &st);
-  if (!err && (!st->snap || entry == 0))
+    {
+      struct node *parent = np->nn->parent ? np->nn->parent : np;
+      dot_ino[0] = np->nn->ino.v;
+      dot_ino[1] = parent->nn->ino.v;
+      if (!st->snap || entry == 0)
+	err = open_get_layers (np, &layers, &nlayers);
+    }
+  node_unlock (np);
+
+  if (!err && layers)
     {
       struct dirsnap *fresh;
-      err = build_snapshot (np, &fresh);
+      err = open_build_snapshot (layers, nlayers, &fresh);
+      open_put_layers (layers, nlayers);
       if (!err)
 	{
 	  dirsnap_free (st->snap);
@@ -255,7 +303,7 @@ netfs_S_dir_readdir (struct protid *user, data_t *data,
 
   while (end < total && (nentries < 0 || end - first < (size_t) nentries))
     {
-      err = record_at (np, st->snap, end, &r);
+      err = record_at (dot_ino, st->snap, end, &r);
       if (err)
 	goto out;
       size_t rec = RECORD_SIZE (r.namlen);
@@ -289,7 +337,7 @@ netfs_S_dir_readdir (struct protid *user, data_t *data,
   char *p = *data;
   for (size_t i = first; i < end; i++)
     {
-      record_at (np, st->snap, i, &r);
+      record_at (dot_ino, st->snap, i, &r);
       size_t rec = RECORD_SIZE (r.namlen);
       struct dirent *d = (struct dirent *) p;
       memset (p, 0, rec);
@@ -302,7 +350,7 @@ netfs_S_dir_readdir (struct protid *user, data_t *data,
     }
 
  out:
-  node_unlock (np);
+  pthread_mutex_unlock (&st->lock);
   return err;
 }
 

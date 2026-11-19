@@ -25,16 +25,22 @@
 #include <hurd/fshelp.h>
 #include <string.h>
 
-/* The node whose nn_stat this thread filled from a probe a moment ago.
-   libnetfs calls netfs_validate_stat right after netfs_attempt_lookup;
-   answering that call from the probe saves one RPC per component.  */
+/* The node whose nn_stat this thread filled from a probe a moment ago,
+   and the node's stat_seq then.  libnetfs calls netfs_validate_stat
+   right after netfs_attempt_lookup; answering that call from the probe
+   saves one RPC per component.  libnetfs skips that call for
+   O_CREAT|O_EXCL on an existing name, so the pair may be met by a later
+   call on this thread: the sequence number refuses it if the node has
+   changed in between.  */
 static __thread struct node *stat_from_probe;
+static __thread uint64_t stat_from_probe_seq;
 
 error_t
 netfs_validate_stat (struct node *np, struct iouser *cred)
 {
   (void) cred;
-  bool fresh = stat_from_probe == np;
+  bool fresh = stat_from_probe == np
+    && stat_from_probe_seq == np->nn->stat_seq;
   stat_from_probe = NULL;
   return fresh ? 0 : node_refresh_stat (np);
 }
@@ -55,6 +61,7 @@ netfs_attempt_lookup (struct iouser *user, struct node *dir,
 {
   size_t len = strlen (name);
   struct node *np = NULL, *stale = NULL;
+  uint64_t seq = node_change_seq ();
   struct ovl_stat st;
   struct merge m;
   error_t err;
@@ -86,7 +93,7 @@ netfs_attempt_lookup (struct iouser *user, struct node *dir,
 
   if (len > OVL_NAME_MAX)
     err = ENAMETOOLONG;
-  else if (merge_name_reserved (name, len))
+  else if (merge_name_reserved (name, len) || dir->nn->detached)
     err = ENOENT;
   if (err)
     goto fail;
@@ -114,19 +121,24 @@ netfs_attempt_lookup (struct iouser *user, struct node *dir,
     goto fail;
 
   node_unlock (dir);
-  if (stale)
-    netfs_nrele_light (stale);
+  node_drop_stale (stale);
   node_retain (np);
   node_lock (np);
-  node_set_stat (np, &st);
+  err = node_apply_probe_stat (np, &st, seq);
+  if (err)
+    {
+      node_unlock (np);
+      node_rele (np);
+      return err;
+    }
   stat_from_probe = np;
+  stat_from_probe_seq = np->nn->stat_seq;
   node_lock_disown ();
   *out = np;
   return 0;
 
  fail:
   node_unlock (dir);
-  if (stale)
-    netfs_nrele_light (stale);
+  node_drop_stale (stale);
   return err;
 }

@@ -130,12 +130,17 @@ merge_release (struct merge *m)
 size_t dirsnap_budget_bytes = 256u << 20;
 static atomic_size_t dirsnap_charged;
 
-#define NAME_CHUNK (64u << 10)
+/* Name storage grows from NAME_CHUNK_MIN, doubling, so that a small
+   snapshot is charged about what it uses.  */
+#define NAME_CHUNK_MIN 256u
+#define NAME_CHUNK_MAX (64u << 10)
+
+uint64_t dirsnap_hash_seed;
 
 struct name_chunk
 {
   struct name_chunk *next;
-  size_t used;
+  size_t size, used;
   char bytes[];
 };
 
@@ -170,6 +175,12 @@ uncharge (struct dirsnap *snap, size_t bytes)
   snap->charged -= bytes;
 }
 
+size_t
+dirsnap_charged_bytes (void)
+{
+  return atomic_load (&dirsnap_charged);
+}
+
 error_t
 dirsnap_new (struct dirsnap **out)
 {
@@ -197,13 +208,19 @@ dirsnap_free (struct dirsnap *snap)
   free (snap);
 }
 
+/* Keyed by dirsnap_hash_seed: a layer that could predict the slot of a
+   name could make every insert walk the whole table.  */
 static uint32_t
 name_hash (const char *name, size_t len)
 {
-  uint32_t h = 2166136261u;
+  uint64_t h = dirsnap_hash_seed ^ 0x9e3779b97f4a7c15ull;
   for (size_t i = 0; i < len; i++)
-    h = (h ^ (unsigned char) name[i]) * 16777619u;
-  return h;
+    {
+      h = (h ^ (unsigned char) name[i]) * 0xff51afd7ed558ccdull;
+      h ^= h >> 29;
+    }
+  h *= 0xc4ceb9fe1a85ec53ull;
+  return h >> 32;
 }
 
 /* The slot that holds NAME, or the free slot where it would go.  */
@@ -231,7 +248,7 @@ dirsnap_has (const struct dirsnap *snap, const struct layer_dirent *ent)
 static error_t
 grow (struct dirsnap *snap)
 {
-  size_t cap = snap->cap ? snap->cap * 2 : 64;
+  size_t cap = snap->cap ? snap->cap * 2 : 8;
   size_t nslots = cap * 4;
   size_t bytes = cap * sizeof *snap->ents + nslots * sizeof *snap->slots;
   size_t old = snap->cap * sizeof *snap->ents
@@ -263,17 +280,23 @@ static char *
 store_name (struct dirsnap *snap, const char *name, size_t len)
 {
   struct name_chunk *c = snap->names;
-  if (!c || NAME_CHUNK - c->used < len + 1)
+  if (!c || c->size - c->used < len + 1)
     {
-      if (!charge (snap, sizeof *c + NAME_CHUNK))
+      size_t size = c ? c->size * 2 : NAME_CHUNK_MIN;
+      if (size > NAME_CHUNK_MAX)
+	size = NAME_CHUNK_MAX;
+      if (size < len + 1)
+	size = len + 1;
+      if (!charge (snap, sizeof *c + size))
 	return NULL;
-      c = malloc (sizeof *c + NAME_CHUNK);
+      c = malloc (sizeof *c + size);
       if (!c)
 	{
-	  uncharge (snap, sizeof *c + NAME_CHUNK);
+	  uncharge (snap, sizeof *c + size);
 	  return NULL;
 	}
       c->next = snap->names;
+      c->size = size;
       c->used = 0;
       snap->names = c;
     }

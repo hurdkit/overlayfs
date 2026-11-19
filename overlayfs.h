@@ -83,14 +83,24 @@
 		      lock while holding it.  It never waits for another
 		      node lock or for mut_lock.
 		      RULE N2 (stage 2): a thread with mut_lock may hold
-		      several.  It takes them deeper-first: a node before
-		      its ancestors; unrelated nodes by depth, then
-		      address.  libnetfs itself takes a node and then its
-		      shadow root, an ancestor (libnetfs/release-peropen.c).
+		      several.  It takes them in the order of the tree: a
+		      node before its ancestors, found by walking parent
+		      pointers, which mut_lock keeps still; unrelated
+		      nodes by address.  libnetfs itself takes a node and
+		      then its shadow root, an ancestor
+		      (libnetfs/release-peropen.c).
 		      "..": read np->nn->parent under np's lock, take a
 		      reference, unlock np, lock the parent.  Never both.
-		      A reference is never dropped with a node lock held,
-		      because the last drop locks the node dropped.
+		      REFERENCES.  The overlay's own code never drops a
+		      node reference with a node lock held (node_rele
+		      asserts it).  libnetfs does: dir-lookup.c puts the
+		      old directory while it holds the new one, and
+		      release-peropen.c puts the shadow root under the
+		      node's lock.  That is safe because a last drop waits
+		      only for the lock of the node being dropped, and
+		      anyone who holds that lock holds a reference to that
+		      node, so the drop was not the last one: the dropper
+		      never waits.
 
    3. cu_lock         (stage 2) Leaf.  Copy-up busy flags.
 
@@ -99,12 +109,18 @@
 
    5. open_lock       Leaf.  The per-open side table.
 
+   Beside the table: each open has a mutex (open.h) that serialises
+   dir_readdir and io_map on that open.  It is taken with no node lock
+   held and a node lock may be taken inside it; nothing takes it while
+   holding a node lock or mut_lock.
+
    No RPC is sent while holding a leaf lock.  RPCs are sent while holding
    node locks.
 
-   Why this cannot deadlock in stage 1: nobody waits for a node lock
-   while holding one, except libnetfs's release_peropen, which takes a
-   node and then an ancestor and so cannot close a cycle on its own.
+   Why this cannot deadlock: without mut_lock nobody waits for a node
+   lock while holding one, except libnetfs's release_peropen, which
+   takes a node and then an ancestor.  The one thread with mut_lock
+   takes node locks in that same direction, so no cycle can close.
 
    LOCK-RANK CHECK (every build): a thread-local count of the node locks
    the overlay's own code holds.  node_lock asserts it is zero.  A

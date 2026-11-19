@@ -23,6 +23,7 @@
 
 #include <assert-backtrace.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -41,6 +42,10 @@ static struct ino_intern intern;
 
 static struct node *ring[NODE_RETAIN];
 static unsigned ring_next;
+
+/* Mixed into the name hash, so that a layer cannot choose names that
+   share a chain.  Set once before the server loop.  */
+uint64_t node_hash_seed;
 
 /* ---- lock rank ---- */
 
@@ -175,6 +180,47 @@ node_set_stat (struct node *np, const struct ovl_stat *st)
     np->nn_translated |= type;
 }
 
+static atomic_uint_fast64_t change_seq = 1;
+
+uint64_t
+node_change_seq (void)
+{
+  return atomic_load (&change_seq);
+}
+
+void
+node_changed (struct node *np)
+{
+  np->nn->stat_seq = atomic_fetch_add (&change_seq, 1) + 1;
+}
+
+error_t
+node_apply_probe_stat (struct node *np, const struct ovl_stat *st,
+		       uint64_t seq)
+{
+  if (np->nn->stat_seq >= seq || (st->mode & S_IFMT) != np->nn->ifmt)
+    return node_refresh_stat (np);
+  node_set_stat (np, st);
+  return 0;
+}
+
+void
+node_set_detached (struct node *np)
+{
+  np->nn->detached = true;
+}
+
+void
+node_drop_stale (struct node *stale)
+{
+  if (!stale)
+    return;
+  node_lock (stale);
+  node_set_detached (stale);
+  node_unlock (stale);
+  netfs_nrele_light (stale);
+}
+
 error_t
 node_refresh_stat (struct node *np)
 {
@@ -225,7 +271,7 @@ hash_upper (uint64_t upper_ino)
 static uint32_t
 hash_lower (struct node *parent, const char *name)
 {
-  uint32_t h = mix64 ((uintptr_t) parent);
+  uint32_t h = mix64 ((uintptr_t) parent ^ node_hash_seed);
   for (; *name; name++)
     h = (h ^ (unsigned char) *name) * 16777619u;
   return h;
@@ -381,7 +427,6 @@ node_get (struct node *dir, const char *name, struct merge *m,
 	 was made for: a layer was changed underneath.  The old node
 	 keeps serving whoever holds it and leaves the index.  */
       index_remove (np);
-      np->nn->detached = true;
       *stale = np;
       np = NULL;
     }
@@ -431,8 +476,6 @@ node_get (struct node *dir, const char *name, struct merge *m,
 	  nn->name = name_copy;
 	  name_copy = NULL;
 	}
-      nn->depth = dir->nn->depth + 1;
-
       /* The index holds a light reference, which
 	 netfs_try_dropping_softrefs gives back.  */
       if (index_insert (np, upper ? KEY_UPPER : KEY_LOWER, hash))

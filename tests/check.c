@@ -256,6 +256,53 @@ test_dirsnap (void)
       dirsnap_free (snap);
     }
   dirsnap_budget_bytes = saved;
+  CHECK (dirsnap_charged_bytes () == 0, "%zu bytes still charged",
+	 dirsnap_charged_bytes ());
+
+  /* A snapshot is charged what it uses: many open one-entry listings
+     must not exhaust the budget (it took 4,001 when each was charged a
+     64 KiB chunk).  */
+  enum { MANY = 50000 };
+  struct dirsnap **many = calloc (MANY, sizeof *many);
+  int made = 0;
+  for (; made < MANY; made++)
+    {
+      e = dent ("one", 7);
+      if (dirsnap_new (&many[made]) != 0)
+	break;
+      if (dirsnap_add (many[made], 0, &e, false, DT_REG) != 0)
+	{
+	  dirsnap_free (many[made]);
+	  break;
+	}
+      dirsnap_seal (many[made]);
+    }
+  CHECK (made == MANY, "only %d one-entry snapshots fit the budget", made);
+  CHECK (dirsnap_charged_bytes () < (size_t) MANY * 1024,
+	 "%zu bytes charged for %d one-entry snapshots",
+	 dirsnap_charged_bytes (), made);
+  for (int i = 0; i < made; i++)
+    dirsnap_free (many[i]);
+  free (many);
+
+  /* The slot of a name depends on the seed.  */
+  uint64_t saved_seed = dirsnap_hash_seed;
+  for (int round = 0; round < 2; round++)
+    {
+      dirsnap_hash_seed = round ? 0x1234567890abcdefull : 0;
+      CHECK (dirsnap_new (&snap) == 0, "dirsnap_new");
+      for (int i = 0; i < 3000; i++)
+	{
+	  snprintf (name, sizeof name, "seeded-%d", i);
+	  e = dent (name, i + 1);
+	  CHECK (dirsnap_add (snap, 0, &e, false, DT_REG) == 0, "add");
+	  CHECK (dirsnap_has (snap, &e), "name %d not found after add", i);
+	}
+      dirsnap_seal (snap);
+      CHECK (dirsnap_count (snap) == 3000, "seed round %d", round);
+      dirsnap_free (snap);
+    }
+  dirsnap_hash_seed = saved_seed;
 }
 
 /* ---- wire parser ---- */

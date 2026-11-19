@@ -69,8 +69,13 @@
 
    plus one flag, valid in every state:
    detached  the node has no name in the overlay any more.  A detached
-	     node is in no index.  Stage 1 detaches a node only when a
-	     layer was changed underneath it; stage 2 also on unlink.
+	     node is in no index.  A node is detached when a layer was
+	     changed underneath it, and on unlink, rmdir and rename over
+	     it.  The flag is written and read under the node's own lock.
+	     A detached directory refuses lookup, readdir and every
+	     mutation with ENOENT, as Linux does for a dead directory:
+	     otherwise the names its removed upper directory hid would
+	     show again, and a create would link into a removed directory.
 
    Whiteout and opaque are not node states.  A whiteout is a name with
    no node (lookup is negative).  Opaque is why a directory is D_UPPER
@@ -99,8 +104,12 @@
 #include "merge.h"
 #include <hurd/netfs.h>
 #include <pthread.h>
+#include <sys/stat.h>
 
 #define NODE_RETAIN 256
+
+/* Seed of the index's name hash; main.c sets it before the server loop.  */
+extern uint64_t node_hash_seed;
 
 enum node_state { F_LOWER, F_UPPER, D_LOWER, D_MERGED, D_UPPER };
 
@@ -127,11 +136,24 @@ struct netnode
      even if a layer links a directory twice.  */
   struct node *parent;
   char *name;                 /* name in parent; NULL iff parent is NULL */
-  unsigned depth;             /* root 0 */
+  /* GUARD RULE for parent and name: a write needs the node's lock AND
+     cache_lock, so a reader may hold either.  The old name is freed
+     after both are released.  The inode number of a directory never
+     changes, so readdir reads its parent's without the parent's lock.  */
 
-  /* ---- layer state ---- */
-  enum node_state state;
+  /* ---- layer state; written under the node's lock ---- */
+  /* Atomic because netfs_get_translator may run without the node lock
+     (libfshelp calls it unlocked).  A transition writes `upper' first
+     and `state' last, and lowers[] keeps its ports until
+     netfs_node_norefs, so an unlocked reader sees a valid object either
+     way.  */
+  _Atomic enum node_state state;
   bool detached;
+  /* The value of the global change counter when nn_stat or the real
+     object last changed through the overlay.  A lookup reads the
+     counter before it probes and applies the probe's stat only to a
+     node that has not changed since.  */
+  uint64_t stat_seq;
   ovl_ino_t ino;              /* what nn_stat.st_ino reports */
   uint32_t gen;               /* bumped when the real object changes
 				 (copy-up).  Per-open map ports compare
@@ -157,7 +179,7 @@ struct netnode
 static inline bool
 node_is_dir (struct node *np)
 {
-  return np->nn->state >= D_LOWER;
+  return np->nn->ifmt == S_IFDIR;
 }
 
 /* The object that data and stat come from: upper if the state has one,
@@ -197,13 +219,16 @@ error_t node_make_root (struct layer_obj *layers, unsigned n,
 
    A cached node of another type, generation or object than the layers
    show now means a layer was changed underneath.  That node is taken
-   out of the index, marked detached and returned in *STALE with the
-   index's light reference, which the caller gives back with
-   netfs_nrele_light once DIR is unlocked; a new node is made.
+   out of the index and returned in *STALE with the index's light
+   reference; a new node is made.  Once DIR is unlocked the caller
+   passes *STALE to node_drop_stale, which marks it detached under its
+   own lock and gives the reference back.
 
    EIO: an upper directory found under another parent or name.  */
 error_t node_get (struct node *dir, const char *name, struct merge *m,
 		  struct node **np, struct node **stale);
+
+void node_drop_stale (struct node *stale);
 
 /* Put directory NP in the retain ring.  The caller holds a reference
    and no node lock, because the evicted node is released here.  */
@@ -212,6 +237,21 @@ void node_retain (struct node *np);
 /* Fill nn_stat and nn_translated of locked NP from ST, a stat of its
    real object.  */
 void node_set_stat (struct node *np, const struct ovl_stat *st);
+
+/* The change counter now.  A lookup calls this before its first probe.  */
+uint64_t node_change_seq (void);
+
+/* Locked NP's attributes or real object are about to differ from what
+   an earlier probe saw.  Every path that changes them calls this.  */
+void node_changed (struct node *np);
+
+/* The lookup's use of a probe's stat: apply ST to locked NP if NP has
+   not changed since SEQ was read, else stat the real object.  */
+error_t node_apply_probe_stat (struct node *np, const struct ovl_stat *st,
+			       uint64_t seq);
+
+/* Mark locked NP detached.  */
+void node_set_detached (struct node *np);
 
 /* Stat the real object and node_set_stat.  NP locked.  */
 error_t node_refresh_stat (struct node *np);

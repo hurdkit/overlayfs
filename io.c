@@ -189,13 +189,15 @@ netfs_S_io_map (struct protid *user, mach_port_t *rdobj,
     return 0;
 
   np = user->po->np;
+  err = open_state (user->po, &st);
+  if (err)
+    return err;
+  pthread_mutex_lock (&st->lock);
   node_lock (np);
   if (np->nn->ifmt != S_IFREG)
     err = EOPNOTSUPP;
   else if (modes & O_WRITE)
     err = EROFS;
-  if (!err)
-    err = open_state (user->po, &st);
   if (!err && (!st->map_valid || st->map_gen != np->nn->gen))
     {
       layer_io_close (&st->map_io);
@@ -210,6 +212,7 @@ netfs_S_io_map (struct protid *user, mach_port_t *rdobj,
   if (!err)
     err = layer_map (&st->map_io, &rd, &wr);
   node_unlock (np);
+  pthread_mutex_unlock (&st->lock);
   if (err)
     return err;
 

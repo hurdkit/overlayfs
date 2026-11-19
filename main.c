@@ -32,6 +32,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
+#include <time.h>
+#include <unistd.h>
 
 char *netfs_server_name = "overlayfs";
 char *netfs_server_version = "0.1";
@@ -156,6 +159,21 @@ netfs_append_args (char **argz, size_t *argz_len)
   return err;
 }
 
+/* Keys for the name hashes.  A layer must not be able to predict them;
+   it need not be secret from anyone else.  */
+static uint64_t
+hash_seed (void)
+{
+  uint64_t seed = 0;
+  struct timespec now;
+
+  if (getrandom (&seed, sizeof seed, GRND_NONBLOCK) == (ssize_t) sizeof seed)
+    return seed;
+  clock_gettime (CLOCK_REALTIME, &now);
+  seed = (uint64_t) now.tv_nsec << 32 ^ now.tv_sec ^ (uintptr_t) &seed;
+  return (seed ^ getpid ()) * 0x9e3779b97f4a7c15ull;
+}
+
 static bool
 is_within (const struct mount_dir *a, const struct mount_dir *b)
 {
@@ -250,6 +268,9 @@ main (int argc, char **argv)
 	error (1, 0, "%s %s is the same as or inside %s %s; "
 	       "the directories of an overlay must not overlap",
 	       dirs[a].what, dirs[a].path, dirs[b].what, dirs[b].path);
+
+  dirsnap_hash_seed = hash_seed ();
+  node_hash_seed = hash_seed ();
 
   netfs_init ();
   open_init ();
