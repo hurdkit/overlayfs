@@ -186,6 +186,8 @@ against 0.20 s on the squashfs mount (one guest, three runs each).
   copies it. A directory made in the upper directory can be renamed.
 - **Hard links.** `link` copies the file up first. A lower file with
   several names becomes a separate file under the name that was written.
+  Only the owner of a file, root, or a caller who may both read and write
+  it may link it (see [Differences from Linux](#differences-from-linux)).
 - **Inode numbers** stay the same across a copy-up while the overlay is
   mounted, except for a lower file with several names.
 - **Permissions.** The caller is checked against the merged view: write and
@@ -255,6 +257,8 @@ Stricter than Linux, on purpose:
 | A second overlay on the same upper or work directory | A warning | Refused | Two writers of one upper directory corrupt each other. |
 | An upper filesystem that lacks a needed operation | Mounts; some operations fail later with `EIO` or `EXDEV` | Mounts read-only and says why | The failure shows at mount, not in an `rmdir`. |
 | The work directory at mount | Emptied | Only the overlay's own leftovers are removed | A mistake there would delete a user's file. |
+| `link` of a file the caller does not own | Allowed unless `fs.protected_hardlinks` is 1, which the distributions set | Always as with `fs.protected_hardlinks=1`: only the owner and root, or a caller who may read and write a regular file that is not setuid or setgid-executable; else `EPERM` | A link to a lower file copies it up, and a user must not make the overlay copy a file he cannot read. |
+| A name with a `/` in it, in an RPC that takes one name (`dir_mkdir`, `dir_link`, `dir_rename` and the like; no libc sends one) | Cannot be expressed | `EINVAL`; trailing slashes are taken off as a libc leaves them on | The layers would resolve such a name themselves. |
 
 Not the same as Linux:
 
@@ -265,6 +269,10 @@ Not the same as Linux:
 | `redirect_dir`, `index`, `metacopy`, `xino`, `nfs_export`, `verity`, data-only lowers, `userxattr`, `uuid`, `volatile` | Not implemented. These are off by default on Linux or rarely used. So `chmod` of a large lower file copies all of it, as on Linux by default. |
 | Inode number of a copied-up file after a remount | The upper file's own. Linux keeps the lower number in an attribute the Hurd cannot store. |
 | Removing a file from a sticky directory that another user owns | `EACCES`. Linux gives `EPERM`. The Hurd's own filesystems give `EACCES` too. |
+| `mknod` of a device by a user who is not root | Allowed, as on the Hurd's own filesystems; Linux gives `EPERM`. The node is the user's, and a translator set on it runs as its owner. A character device 0:0 is refused for everyone (`EPERM`): it is a whiteout. |
+| `open` of a directory with `O_TRUNC` | `EINVAL`, as on the Hurd's ext2fs. Linux gives `EISDIR`. |
+| `open` with `O_CREAT` of a symlink whose target does not exist | `ENOENT`, as from every libnetfs translator. Linux and the Hurd's ext2fs create the target. |
+| Timestamps | Whole seconds on an ext2fs upper, as ext2fs keeps them. Linux keeps nanoseconds. |
 | `touch` by a caller with write permission who is not the owner | Refused, as on the Hurd's own filesystems. |
 | Inode numbers | The layer's number shifted left, with the layer's index in the low bits. Linux shows the layer's number unchanged when all layers are on one filesystem. |
 | `st_dev` | The translator's process id, as for every Hurd translator. It changes at each mount. |
@@ -276,8 +284,13 @@ Not the same as Linux:
 
 - **One writer at a time.** Every change of a name is done under one lock.
   Reads, writes to open files, and the copying of file data are not.
-- **Removing or replacing a large directory** lists it first, under that
-  lock.
+- **Removing a directory, or renaming onto one,** reads it under that lock
+  until the first visible entry. A directory that is empty because every
+  lower entry in it was removed is read whole (one whiteout per entry), and
+  a lower filesystem that does not answer holds every change of a name
+  until it does.
+- **Races were tested on one processor only**; the guest kernel has no
+  second one.
 - **A tmpfs upper directory.** The Hurd's tmpfs fills holes, does not
   update a directory's modification time when an entry is added or removed,
   and on the system this was tested on stops the kernel when a file is cut
@@ -379,10 +392,40 @@ its name. That sync is the limit, and it is what makes a crash unable to
 leave half a file.
 
 **Cost of a create and an unlink.** 1,000 empty files, median of seven
-rounds: 0.37 s to create and 0.35 s to unlink through the overlay, against
+rounds: 0.37 s to create and 0.35 s to unlink through the overlay (0.38 s
+and 0.34 s when measured again after the review fixes, five rounds), against
 0.29 s and 0.29 s in a bare ext2fs directory. The difference is the
 overlay's extra RPCs per file: a probe of each layer, and the owner, mode
 and author of the new file set one by one before it is linked.
+
+**Cost of the syncs that keep staged directories whole.** A mkdir, a
+directory copy-up, a mkdir over a removed name and the rmdir of such a
+directory each send one RPC more than before the fixes of the first
+review (6, 12, 17 and 13 to the upper filesystem, counted with
+`overlayfs.stats`). In time that is no measurable difference: 1,000
+mkdirs took 1.71 s (range 1.71 to 1.74 over five rounds) against 1.72 s
+(1.69 to 1.74) before, and a mkdir over a removed name 6.4 ms both
+before and after.
+
+**Emptiness test.** `rmdir` of a directory with 20,000 entries in a lower
+layer answers `ENOTEMPTY` in 1 ms, and the longest create+unlink in
+another directory meanwhile took 3 ms. Before the test stopped at the
+first visible entry these were 0.27 s and 0.3 to 0.5 s.
+
+**Also tried in the guest.** 33,000 lower files removed through the
+overlay on an ext2fs upper, where one inode takes 32,000 links: the
+whiteouts are on two inodes, the directories list empty, files can be
+created over them and removed again, six of the directories can be
+removed, and after a remount nothing is back. The squashfs translator
+under the lower killed when a fifth of a 100 MiB copy-up was written: the
+open fails with `EIO`, upper holds no file of that name, the space is free
+again, the work directory is empty, and after both are mounted again the
+file reads whole from the lower. 31 hand-made records in the work
+directory: the 22 malformed ones (among them paths with `..`) stop the
+mount with a message and change nothing; the 9 well-formed ones do what
+the three recovery rules say to the names they give and nothing else.
+Raw RPCs with a name such as `aaa/bbb` or `../x`, as an unprivileged
+user: `EINVAL`, and nothing is made anywhere.
 
 **Memory.** After 4,000 mixed operations (create, rename, unlink, mkdir,
 rmdir, symlink) the translator had 22,984 bytes allocated at exit; after
@@ -400,7 +443,7 @@ recovers it, both tested on the host against `tests/layer_model.c`;
 `copyup.c` brings an object into the upper directory; `mutate.c`, `io.c`,
 `lookup.c` and `readdir.c` are the libnetfs callbacks and the four server
 routines the translator replaces; `main.c` parses options, checks the
-layers and runs the recovery before it starts.
+layers, runs the recovery before it starts, and supplies the demuxer.
 
 ## License
 

@@ -18,9 +18,9 @@
    along with this program; if not, write to the Free Software
    Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111, USA. */
 
-/* layer_model.c implements layer.h with the semantics measured on
-   ext2fs and tmpfs in the guest (.audit/overlayfs-prim/out.log in the
-   hurdkit workspace):
+/* layer_model.c implements layer.h with the semantics measured on the
+   Hurd's ext2fs and tmpfs in an x86_64 guest, by sending each RPC to a
+   scratch directory of each:
 
      link, excl           EEXIST over any existing name
      link, replace        swaps out a file or a whiteout; EISDIR on a
