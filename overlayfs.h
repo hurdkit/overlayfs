@@ -130,8 +130,10 @@
 
 #define OVL_NAME_MAX 255
 
-/* libnetfs copies a symlink target of st_size bytes onto its stack, so
-   a layer must not be able to claim a large one.  */
+/* libnetfs copies a symlink target of st_size bytes onto its stack,
+   and copies an absolute target plus the rest of the path (under 1024
+   bytes) into its reply with no bound.  The reply buffer is two pages
+   or more, so a target of at most this size stays inside it.  */
 #define OVL_SYMLINK_MAX 4096
 
 /* An inode number of the overlay.  Branded so that a layer's own inode

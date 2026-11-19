@@ -1,0 +1,274 @@
+/* main.c - Options, layer resolution, mount checks, startup.
+
+   Copyright (C) 2026 Free Software Foundation, Inc.
+
+   This file is part of the GNU Hurd.
+
+   The GNU Hurd is free software; you can redistribute it and/or modify it
+   under the terms of the GNU General Public License as published by
+   the Free Software Foundation; either version 2, or (at your option)
+   any later version.
+
+   The GNU Hurd is distributed in the hope that it will be useful, but
+   WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+   General Public License for more details.
+
+   You should have received a copy of the GNU General Public License
+   along with this program; if not, write to the Free Software
+   Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111, USA. */
+
+#include "ino.h"
+#include "node.h"
+#include "open.h"
+#include "stats.h"
+
+#include <argp.h>
+#include <argz.h>
+#include <error.h>
+#include <fcntl.h>
+#include <hurd.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+char *netfs_server_name = "overlayfs";
+char *netfs_server_version = "0.1";
+int netfs_maxsymlinks = 12;
+
+const char *argp_program_version = "overlayfs 0.1";
+
+static const char doc[] =
+  "Show DIR over the directories below it as one tree, as Linux "
+  "overlayfs does.  The leftmost --lowerdir is on top.  With --upperdir "
+  "and --workdir the upper directory is on top of them all.  This version "
+  "is read-only: it shows the upper directory and never writes to it.";
+
+static const struct argp_option options[] =
+{
+  { "lowerdir", 'l', "DIR[:DIR...]", 0,
+    "Lower directories, top first; a ':' in a name is written '\\:'", 0 },
+  { "upperdir", 'u', "DIR", 0, "Upper directory (needs --workdir)", 0 },
+  { "workdir", 'w', "DIR", 0,
+    "Work directory on the filesystem of --upperdir", 0 },
+  { 0 }
+};
+
+/* The options as given, for fsysopts.  */
+static char *opt_lower, *opt_upper, *opt_work;
+
+static char *lower_paths[OVL_MAX_LOWER];
+static unsigned n_lower_paths;
+
+/* One directory the mount uses, for the overlap checks.  */
+struct mount_dir
+{
+  const char *what, *path;
+  struct layer_obj obj;
+  struct layer_id *ids;
+  size_t nids;
+};
+
+/* Split "a:b\:c:d" into lower_paths.  */
+static void
+split_lowerdir (const char *arg, struct argp_state *state)
+{
+  char *copy = strdup (arg), *out = copy, *start = copy;
+  if (!copy)
+    argp_failure (state, 1, ENOMEM, "--lowerdir");
+
+  for (const char *in = arg;; in++)
+    {
+      if (in[0] == '\\' && in[1] != '\0')
+	*out++ = *++in;
+      else if (*in == ':' || *in == '\0')
+	{
+	  *out++ = '\0';
+	  if (*start == '\0')
+	    argp_failure (state, 1, 0, "--lowerdir has an empty directory name");
+	  if (n_lower_paths == OVL_MAX_LOWER)
+	    argp_failure (state, 1, 0, "more than %d lower directories",
+			  OVL_MAX_LOWER);
+	  lower_paths[n_lower_paths++] = start;
+	  start = out;
+	  if (*in == '\0')
+	    break;
+	}
+      else
+	*out++ = *in;
+    }
+}
+
+static error_t
+parse_opt (int key, char *arg, struct argp_state *state)
+{
+  char **slot;
+
+  switch (key)
+    {
+    case 'l': slot = &opt_lower; break;
+    case 'u': slot = &opt_upper; break;
+    case 'w': slot = &opt_work; break;
+    case ARGP_KEY_ARG:
+      argp_failure (state, 1, 0, "unexpected argument '%s'", arg);
+      return EINVAL;
+    case ARGP_KEY_END:
+      if (!opt_lower)
+	argp_failure (state, 1, 0, "no --lowerdir given");
+      if (opt_upper && !opt_work)
+	argp_failure (state, 1, 0, "--upperdir needs --workdir");
+      if (opt_work && !opt_upper)
+	argp_failure (state, 1, 0, "--workdir needs --upperdir");
+      return 0;
+    default:
+      return ARGP_ERR_UNKNOWN;
+    }
+
+  if (*slot)
+    argp_failure (state, 1, 0, "--%s given twice",
+		  options[slot == &opt_lower ? 0
+			  : slot == &opt_upper ? 1 : 2].name);
+  *slot = arg;
+  if (key == 'l')
+    split_lowerdir (arg, state);
+  return 0;
+}
+
+static const struct argp argp = { options, parse_opt, 0, doc, 0, 0, 0 };
+
+error_t
+netfs_append_args (char **argz, size_t *argz_len)
+{
+  static const char *const names[] = { "lowerdir", "upperdir", "workdir" };
+  char *const values[] = { opt_lower, opt_upper, opt_work };
+  error_t err = 0;
+
+  for (int i = 0; !err && i < 3; i++)
+    if (values[i])
+      {
+	char *opt;
+	if (asprintf (&opt, "--%s=%s", names[i], values[i]) < 0)
+	  return ENOMEM;
+	err = argz_add (argz, argz_len, opt);
+	free (opt);
+      }
+  return err;
+}
+
+static bool
+is_within (const struct mount_dir *a, const struct mount_dir *b)
+{
+  for (size_t i = 0; i < a->nids; i++)
+    if (a->ids[i].fs == b->ids[0].fs && a->ids[i].ino == b->ids[0].ino)
+      return true;
+  return false;
+}
+
+static void
+walk_up (struct mount_dir *d)
+{
+  error_t err = layer_ancestry (&d->obj, &d->ids, &d->nids);
+  if (err)
+    error (1, err, "%s: cannot walk to the root", d->path ?: d->what);
+}
+
+#ifdef OVL_STATS
+atomic_ulong ovl_counters[OVL_C_MAX];
+
+static void
+print_counters (void)
+{
+#define X(name) \
+  fprintf (stderr, "overlayfs.stats: " #name " %lu\n", \
+	   atomic_load (&ovl_counters[OVL_C_##name]));
+  OVL_COUNTERS (X)
+#undef X
+}
+#endif
+
+int
+main (int argc, char **argv)
+{
+  /* Upper, work, then the lowers.  */
+  static struct mount_dir dirs[OVL_MAX_LOWER + 2];
+  struct layer_obj layers[OVL_MAX_LOWER + 1];
+  struct ovl_stat st, top_st;
+  struct mount_dir under = { .what = "the mount point" };
+  unsigned ndirs = 0, nlayers = 0;
+  mach_port_t bootstrap, underlying;
+  error_t err;
+
+  argp_parse (&argp, argc, argv, 0, 0, 0);
+
+  task_get_bootstrap_port (mach_task_self (), &bootstrap);
+  if (bootstrap == MACH_PORT_NULL)
+    error (1, 0, "must be started as a translator");
+
+  ovl_config.nlower = n_lower_paths;
+  ovl_config.have_upper = opt_upper != NULL;
+  ovl_config.ino_shift = ino_shift_for (n_lower_paths);
+
+  /* Every layer path is resolved before netfs_startup: a path through
+     the mount point then reaches the directory under it, not us.  */
+  if (opt_upper)
+    {
+      dirs[ndirs] = (struct mount_dir) { .what = "--upperdir", .path = opt_upper };
+      err = layer_open_root (opt_upper, OVL_UPPER, &dirs[ndirs].obj, &top_st);
+      if (err)
+	error (1, err, "--upperdir %s", opt_upper);
+      layers[nlayers++] = dirs[ndirs++].obj;
+
+      dirs[ndirs] = (struct mount_dir) { .what = "--workdir", .path = opt_work };
+      err = layer_open_work (opt_work, &layers[0], &dirs[ndirs].obj);
+      if (err == EXDEV)
+	error (1, 0, "--workdir %s is not on the filesystem of --upperdir %s",
+	       opt_work, opt_upper);
+      if (err)
+	error (1, err, "--workdir %s", opt_work);
+      ndirs++;
+    }
+  for (unsigned i = 0; i < n_lower_paths; i++)
+    {
+      dirs[ndirs] = (struct mount_dir) { .what = "--lowerdir", .path = lower_paths[i] };
+      err = layer_open_root (lower_paths[i], i + 1, &dirs[ndirs].obj,
+			     nlayers == 0 ? &top_st : &st);
+      if (err)
+	error (1, err, "--lowerdir %s", lower_paths[i]);
+      layers[nlayers++] = dirs[ndirs++].obj;
+    }
+
+  for (unsigned i = 0; i < ndirs; i++)
+    walk_up (&dirs[i]);
+  for (unsigned a = 0; a < ndirs; a++)
+    for (unsigned b = 0; b < ndirs; b++)
+      if (a != b && is_within (&dirs[a], &dirs[b]))
+	error (1, 0, "%s %s is the same as or inside %s %s; "
+	       "the directories of an overlay must not overlap",
+	       dirs[a].what, dirs[a].path, dirs[b].what, dirs[b].path);
+
+  netfs_init ();
+  open_init ();
+  underlying = netfs_startup (bootstrap, 0);
+
+  /* An upper or work directory under the mount point would be written
+     to through the directory the overlay hides.  The node under the
+     mount point is only known now, so the refusal comes after settrans
+     was answered; nothing was served yet.  */
+  layer_from_port (underlying, &under.obj);
+  walk_up (&under);
+  for (unsigned i = 0; opt_upper && i < 2; i++)
+    if (is_within (&dirs[i], &under))
+      error (1, 0, "%s %s is inside the mount point",
+	     dirs[i].what, dirs[i].path);
+
+  err = node_make_root (layers, nlayers, &top_st, &netfs_root_node);
+  if (err)
+    error (1, err, "cannot make the root node");
+
+#ifdef OVL_STATS
+  atexit (print_counters);
+#endif
+
+  netfs_server_loop ();
+  return 0;
+}
