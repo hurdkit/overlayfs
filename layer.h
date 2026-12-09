@@ -48,6 +48,7 @@
 
 #include "overlayfs.h"
 #include <errno.h>
+#include <stdint.h>
 #include <sys/types.h>
 
 /* A reference to one object in one layer.  Holds one send right.
@@ -101,6 +102,25 @@ error_t layer_open_root (const char *path, uint8_t layer,
 error_t layer_open_work (const char *path,
 			 const struct layer_obj *upper_root,
 			 struct layer_obj *work);
+
+/* By-port siblings of the two openers above, for layers the caller
+   addressed by port (subhurd's sealed in-rootfs upper store, plan
+   §6/§7).  PORT is a send right owned by the caller; these take
+   ownership of one send right on it.  The by-port root opener records
+   st_fsid from the port itself, exactly as layer_open_root does from
+   its path stat, so stat_in_layer's fsid invariant holds per layer.
+   ENOTDIR if PORT is not a directory.  */
+error_t layer_open_root_port (uintptr_t port, uint8_t layer,
+			      struct layer_obj *root, struct ovl_stat *out);
+error_t layer_open_work_port (uintptr_t port,
+			      const struct layer_obj *upper_root,
+			      struct layer_obj *work);
+
+/* Open NAME (one component) under DIRPORT and require a directory.
+   Used to open upper/<NAME> and work/<NAME> under the sealed store
+   root passed in INIT_PORT_CWDIR.  */
+error_t layer_open_under (uintptr_t dirport, const char *name,
+			  uintptr_t *out);
 
 /* Wrap the port netfs_startup returned for the node under the mount
    point, so that layer_ancestry can walk from it.  */

@@ -23,6 +23,7 @@
 
 #include <assert-backtrace.h>
 #include <fcntl.h>
+#include <hurd/fshelp.h>
 #include <limits.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -594,6 +595,21 @@ void
 netfs_try_dropping_softrefs (struct node *np)
 {
   bool dropped = false;
+
+  /* A node carrying a live active translator must stay in the index:
+     libnetfs finds the translator through this node's transbox on
+     every lookup, and an active-only install (file_set_translator
+     with passive_flags=0, as /hurd/startup does for /servers/startup)
+     writes no passive record to any layer, so dropping the node
+     would orphan the active port and the name would revert to the
+     plain underlying file.  libdiskfs gets this for free from its
+     inode cache; the overlay's ephemeral nodes need the explicit
+     check.  The caller holds np->lock here (netfs_nrele/nput paths),
+     which covers transbox->active.  When the translator later dies
+     or is gone away, fshelp clears active and the next softref
+     drop (or a lookup that finds it dead) unindexes the node. */
+  if (fshelp_translated (&np->transbox))
+    return;
 
   pthread_mutex_lock (&cache_lock);
   if (np->nn->key != KEY_NONE)

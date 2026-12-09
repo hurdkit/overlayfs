@@ -133,6 +133,21 @@ copyup_one_dir (struct mut *m, struct node *d)
     err = ENOENT;
   else
     err = layer_stat (&d->nn->lowers[0], &lst);
+  /* Directory copy-up carries no data, but the same mutable-lower
+     guard applies cheaply: re-stat before the plan runs and refuse
+     a lower directory that changed type or generation under us
+     (plan §5).  Attributes are re-read by the plan itself.  */
+  if (!err)
+    {
+      struct ovl_stat now;
+      error_t rerr = layer_stat (&d->nn->lowers[0], &now);
+      if (rerr)
+	err = rerr;
+      else if (now.gen != lst.gen
+	       || (now.mode & S_IFMT) != (lst.mode & S_IFMT)
+	       || !S_ISDIR (now.mode))
+	err = ESTALE;
+    }
   if (!err)
     err = type_record (&d->nn->lowers[0], &lst, &argz, &argz_len);
   if (!err)
@@ -264,6 +279,25 @@ copyup_file (struct node *np, enum copyup_data data)
       args.attrs = &attrs;
       err = txn_run (NULL, &ovl_env, &plan, 0, plan.commit, &args,
 		     &committed);
+    }
+  if (!err)
+    {
+      /* Mutable-lower guard (subhurd plan §5): the lower port is the
+	 same object throughout, but its contents may have been rewritten
+	 in place mid-copy.  Re-stat and compare against the pre-copy
+	 stat before publishing: gen catches replace/realloc where
+	 coarse timestamps would not, mtime/ctime catch in-place
+	 rewrites.  A change discards the staging copy with ESTALE —
+	 no retry, matching txn_exec's slot_probe contract.  */
+      struct ovl_stat now;
+      error_t rerr = layer_stat (&lower, &now);
+      if (rerr)
+	err = rerr;
+      else if (now.gen != lst.gen || now.size != lst.size
+	       || now.mtime_s != lst.mtime_s || now.mtime_ns != lst.mtime_ns
+	       || now.ctime_s != lst.ctime_s || now.ctime_ns != lst.ctime_ns
+	       || (now.mode & S_IFMT) != (lst.mode & S_IFMT))
+	err = ESTALE;
     }
   if (!err)
     err = publish (np, &plan, &args, lst.nlink <= 1);

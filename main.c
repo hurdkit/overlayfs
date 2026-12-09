@@ -51,6 +51,13 @@ static const char doc[] =
   "change; the lower directories are never written.  Without them the "
   "overlay is read-only.";
 
+/* Keys for the by-port layer options (subhurd plan §6/§7).  Values
+   above the argp user range ('u','w','l' are the paths) are unused. */
+#define OPT_UPPERDIR_PORT   0x100
+#define OPT_WORKDIR_PORT    0x101
+#define OPT_UPPERDIR_UNDER  0x102
+#define OPT_WORKDIR_UNDER   0x103
+
 static const struct argp_option options[] =
 {
   { "lowerdir", 'l', "DIR[:DIR...]", 0,
@@ -58,11 +65,22 @@ static const struct argp_option options[] =
   { "upperdir", 'u', "DIR", 0, "Upper directory (needs --workdir)", 0 },
   { "workdir", 'w', "DIR", 0,
     "Work directory on the filesystem of --upperdir", 0 },
+  { "upperdir-port", OPT_UPPERDIR_PORT, "PORT", 0,
+    "Upper directory addressed by port name in this task "
+    "(needs --workdir or --workdir-port)", 0 },
+  { "workdir-port", OPT_WORKDIR_PORT, "PORT", 0,
+    "Work directory addressed by port name in this task", 0 },
+  { "upperdir-under", OPT_UPPERDIR_UNDER, "NAME", 0,
+    "Upper directory NAME under the CWDIR port (sealed store root)", 0 },
+  { "workdir-under", OPT_WORKDIR_UNDER, "NAME", 0,
+    "Work directory NAME under the CWDIR port", 0 },
   { 0 }
 };
 
 /* The options as given, for fsysopts.  */
 static char *opt_lower, *opt_upper, *opt_work;
+static int opt_upper_port = -1, opt_work_port = -1;
+static char *opt_upper_under, *opt_work_under;
 
 static char *lower_paths[OVL_MAX_LOWER];
 static unsigned n_lower_paths;
@@ -116,16 +134,57 @@ parse_opt (int key, char *arg, struct argp_state *state)
     case 'l': slot = &opt_lower; break;
     case 'u': slot = &opt_upper; break;
     case 'w': slot = &opt_work; break;
+    case OPT_UPPERDIR_PORT:
+      if (opt_upper || opt_upper_port >= 0 || opt_upper_under)
+	argp_failure (state, 1, 0, "--upperdir-port conflicts with --upperdir/--upperdir-under");
+      opt_upper_port = atoi (arg);
+      return 0;
+    case OPT_WORKDIR_PORT:
+      if (opt_work || opt_work_port >= 0 || opt_work_under)
+	argp_failure (state, 1, 0, "--workdir-port conflicts with --workdir/--workdir-under");
+      opt_work_port = atoi (arg);
+      return 0;
+    case OPT_UPPERDIR_UNDER:
+      /* NAME or KIND/NAME (e.g. upper/<NAME> under the sealed store
+	 root): components are walked one by one in layer_open_under,
+	 never resolved as one path. */
+      if (*arg == '\0' || arg[0] == '/' || strstr (arg, "//")
+	  || !strcmp (arg, ".") || !strcmp (arg, "..")
+	  || (strchr (arg, '/') && (!strcmp (strchr (arg, '/') + 1, ".")
+				    || !strcmp (strchr (arg, '/') + 1, ".."))))
+	argp_failure (state, 1, 0, "--upperdir-under has an empty or dot component");
+      if (opt_upper || opt_upper_port >= 0 || opt_upper_under)
+	argp_failure (state, 1, 0, "--upperdir-under conflicts with --upperdir/--upperdir-port");
+      opt_upper_under = arg;
+      return 0;
+    case OPT_WORKDIR_UNDER:
+      if (*arg == '\0' || arg[0] == '/' || strstr (arg, "//")
+	  || !strcmp (arg, ".") || !strcmp (arg, "..")
+	  || (strchr (arg, '/') && (!strcmp (strchr (arg, '/') + 1, ".")
+				    || !strcmp (strchr (arg, '/') + 1, ".."))))
+	argp_failure (state, 1, 0, "--workdir-under has an empty or dot component");
+      if (opt_work || opt_work_port >= 0 || opt_work_under)
+	argp_failure (state, 1, 0, "--workdir-under conflicts with --workdir/--workdir-port");
+      opt_work_under = arg;
+      return 0;
     case ARGP_KEY_ARG:
       argp_failure (state, 1, 0, "unexpected argument '%s'", arg);
       return EINVAL;
     case ARGP_KEY_END:
       if (!opt_lower)
 	argp_failure (state, 1, 0, "no --lowerdir given");
-      if (opt_upper && !opt_work)
-	argp_failure (state, 1, 0, "--upperdir needs --workdir");
-      if (opt_work && !opt_upper)
-	argp_failure (state, 1, 0, "--workdir needs --upperdir");
+      {
+	bool have_upper = opt_upper || opt_upper_port >= 0 || opt_upper_under;
+	bool have_work = opt_work || opt_work_port >= 0 || opt_work_under;
+	if (have_upper && !have_work)
+	  argp_failure (state, 1, 0, "an upper directory needs a work directory");
+	if (have_work && !have_upper)
+	  argp_failure (state, 1, 0, "a work directory needs an upper directory");
+	if ((opt_upper_under && !opt_work_under && opt_work_port < 0 && !opt_work)
+	    || (opt_work_under && !opt_upper_under && opt_upper_port < 0 && !opt_upper))
+	  argp_failure (state, 1, 0, "--upperdir-under/--workdir-under must be given as a pair "
+			"(or not at all)");
+      }
       return 0;
     default:
       return ARGP_ERR_UNKNOWN;
@@ -159,6 +218,9 @@ netfs_append_args (char **argz, size_t *argz_len)
 	err = argz_add (argz, argz_len, opt);
 	free (opt);
       }
+  /* By-port layers are not reproducible from argv (the port names are
+     task-local), so they are not echoed; /proc/self/cmdline of the
+     launcher carries the full spelling.  */
   return err;
 }
 
@@ -292,26 +354,73 @@ main (int argc, char **argv)
     error (1, 0, "must be started as a translator");
 
   ovl_config.nlower = n_lower_paths;
-  ovl_config.have_upper = opt_upper != NULL;
+  ovl_config.have_upper = opt_upper || opt_upper_port >= 0 || opt_upper_under;
   ovl_config.ino_shift = ino_shift_for (n_lower_paths);
 
   /* Every layer path is resolved before netfs_startup: a path through
      the mount point then reaches the directory under it, not us.  */
-  if (opt_upper)
+  if (ovl_config.have_upper)
     {
       dirs[ndirs] = (struct mount_dir) { .what = "--upperdir", .path = opt_upper };
-      err = layer_open_root (opt_upper, OVL_UPPER, &dirs[ndirs].obj, &top_st);
-      if (err)
-	error (1, err, "--upperdir %s", opt_upper);
+      if (opt_upper)
+	{
+	  err = layer_open_root (opt_upper, OVL_UPPER, &dirs[ndirs].obj, &top_st);
+	  if (err)
+	    error (1, err, "--upperdir %s", opt_upper);
+	}
+      else if (opt_upper_port >= 0)
+	{
+	  /* The launcher inserted the right under this name (plan §6). */
+	  err = layer_open_root_port ((mach_port_t) opt_upper_port, OVL_UPPER,
+				      &dirs[ndirs].obj, &top_st);
+	  if (err)
+	    error (1, err, "--upperdir-port %d", opt_upper_port);
+	}
+      else
+	{
+	  /* NAME under the sealed store root in CWDIR (plan §6 shape 1):
+	     no task-handle plumbing, the seal is the confinement. */
+	  uintptr_t store = getcwdir ();
+	  uintptr_t uport;
+	  err = layer_open_under (store, opt_upper_under, &uport);
+	  if (err)
+	    error (1, err, "--upperdir-under %s", opt_upper_under);
+	  err = layer_open_root_port (uport, OVL_UPPER, &dirs[ndirs].obj,
+				      &top_st);
+	  if (err)
+	    error (1, err, "--upperdir-under %s", opt_upper_under);
+	}
       layers[nlayers++] = dirs[ndirs++].obj;
 
       dirs[ndirs] = (struct mount_dir) { .what = "--workdir", .path = opt_work };
-      err = layer_open_work (opt_work, &layers[0], &dirs[ndirs].obj);
-      if (err == EXDEV)
-	error (1, 0, "--workdir %s is not on the filesystem of --upperdir %s",
-	       opt_work, opt_upper);
+      if (opt_work)
+	{
+	  err = layer_open_work (opt_work, &layers[0], &dirs[ndirs].obj);
+	  if (err == EXDEV)
+	    error (1, 0, "--workdir %s is not on the filesystem of --upperdir %s",
+		   opt_work, opt_upper);
+	}
+      else if (opt_work_port >= 0)
+	{
+	  err = layer_open_work_port ((mach_port_t) opt_work_port, &layers[0],
+				      &dirs[ndirs].obj);
+	  if (err == EXDEV)
+	    error (1, 0, "--workdir-port %d is not on the filesystem of the upper",
+		   opt_work_port);
+	}
+      else
+	{
+	  uintptr_t store = getcwdir ();
+	  uintptr_t wport;
+	  err = layer_open_under (store, opt_work_under, &wport);
+	  if (!err)
+	    err = layer_open_work_port (wport, &layers[0], &dirs[ndirs].obj);
+	  if (err == EXDEV)
+	    error (1, 0, "--workdir-under %s is not on the filesystem of the upper",
+		   opt_work_under);
+	}
       if (err)
-	error (1, err, "--workdir %s", opt_work);
+	error (1, err, "--workdir %s", opt_work ? opt_work : "(by port/under)");
       ndirs++;
     }
   for (unsigned i = 0; i < n_lower_paths; i++)
@@ -355,12 +464,12 @@ main (int argc, char **argv)
      was answered; nothing was served yet.  */
   layer_from_port (underlying, &under.obj);
   walk_up (&under);
-  for (unsigned i = 0; opt_upper && i < 2; i++)
+  for (unsigned i = 0; ovl_config.have_upper && i < 2; i++)
     if (is_within (&dirs[i], &under))
       error (1, 0, "%s %s is inside the mount point",
 	     dirs[i].what, dirs[i].path);
 
-  if (opt_upper)
+  if (ovl_config.have_upper)
     prepare_writes (&layers[0], &dirs[1].obj);
 
   err = node_make_root (layers, nlayers, &top_st, &netfs_root_node);

@@ -241,6 +241,102 @@ layer_open_work (const char *path, const struct layer_obj *upper_root,
   return 0;
 }
 
+/* Take ownership of PORT (one send right), stat it, and require a
+   directory.  On error the right is dropped.  */
+static error_t
+adopt_dir_port (mach_port_t port, io_statbuf_t *st)
+{
+  error_t err = stat_port (port, st);
+  if (!err && !S_ISDIR (st->st_mode))
+    err = ENOTDIR;
+  if (err)
+    port_drop (port);
+  return err;
+}
+
+error_t
+layer_open_root_port (uintptr_t port, uint8_t layer,
+		      struct layer_obj *root, struct ovl_stat *out)
+{
+  io_statbuf_t st;
+  error_t err = adopt_dir_port (port, &st);
+  if (!err)
+    err = convert_stat (&st, out);
+  if (err)
+    return err;
+  layer_fsid[layer] = st.st_fsid;
+  root->handle = port;
+  root->layer = layer;
+  return 0;
+}
+
+error_t
+layer_open_work_port (uintptr_t port, const struct layer_obj *upper_root,
+		      struct layer_obj *work)
+{
+  io_statbuf_t st;
+  error_t err = adopt_dir_port (port, &st);
+  if (err)
+    return err;
+  if (st.st_fsid != layer_fsid[upper_root->layer])
+    {
+      port_drop (port);
+      return EXDEV;
+    }
+  work->handle = port;
+  work->layer = upper_root->layer;
+  return 0;
+}
+
+/* NAME may be "upper/<NAME>" (two components) when opening under a
+   store root: walk component by component, each checked, never a
+   multi-component lookup (layer boundary rule, layer.h). */
+error_t
+layer_open_under (uintptr_t dirport, const char *name, uintptr_t *out)
+{
+  mach_port_t dir = (mach_port_t) dirport;
+  mach_port_t port = MACH_PORT_NULL;
+  const char *p = name;
+  error_t err = 0;
+
+  for (;;)
+    {
+      const char *slash = strchr (p, '/');
+      size_t len = slash ? (size_t) (slash - p) : strlen (p);
+      char comp[256];
+      if (len == 0 || len >= sizeof comp)
+	return EINVAL;
+      memcpy (comp, p, len);
+      comp[len] = '\0';
+      err = component (comp);
+      if (err)
+	return err;
+      err = lookup_one (dir, comp, OBJ_FLAGS, &port);
+      if (err)
+	{
+	  if (dir != (mach_port_t) dirport)
+	    port_drop (dir);
+	  return err;
+	}
+      if (!slash)
+	break;
+      dir = port;
+      p = slash + 1;
+    }
+  io_statbuf_t st;
+  err = adopt_dir_port (port, &st);
+  if (err)
+    {
+      if (dir != (mach_port_t) dirport)
+	port_drop (dir);
+      return err;
+    }
+  if (dir != (mach_port_t) dirport)
+    port_drop (dir);
+  *out = port;
+  return 0;
+}
+
 void
 layer_from_port (uintptr_t port, struct layer_obj *obj)
 {
