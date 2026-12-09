@@ -61,11 +61,11 @@ CROSS_READELF  ?= $(HURD_PREFIX)/bin/x86_64-gnu-readelf
 # with the host compiler too.
 PURE = merge.c wire.c ino.c
 TXN = txn_plan.c txn_exec.c
-SRCS = main.c node.c lookup.c readdir.c io.c copyup.c mutate.c \
+SRCS = main.c node.c lookup.c readdir.c io.c copyup.c mutate.c reauth.c \
        layer_hurd.c $(TXN) $(PURE)
 HDRS = overlayfs.h layer.h merge.h ino.h node.h open.h stats.h protid.h \
-       txn.h copyup.h
-STUBS = fs_S.h io_S.h ifsock_S.h
+       txn.h copyup.h reauth.h
+STUBS = fs_S.h io_S.h ifsock_S.h fsys_reply_U.h
 OBJS = $(SRCS:.c=.o)
 
 all: overlayfs overlayfs.static overlayfs-fault.static
@@ -126,6 +126,14 @@ ifsock_S.h: mig-mutate.h
 	echo '#include <hurd/ifsock.defs>' | $(MIG) -n -cc '$(CC) -E -x c' \
 	    -I$(HURD_PREFIX)/include -DSERVERPREFIX=S_ -DHURD_SERVER=1 \
 	    -imacros mig-mutate.h -prefix netfs_ -sheader $@ /dev/stdin
+
+# Reply stubs for fsys_init (reauth.c's fsys_init override replies
+# MIG_NO_REPLY-style, like libdiskfs's handler).  The symbols live in
+# libnetfs (fsys_replyUser.o); only the header is generated here.
+fsys_reply_U.h: mig-mutate.h
+	echo '#include <hurd/fsys_reply.defs>' | $(MIG) -n -cc '$(CC) -E -x c' \
+	    -I$(HURD_PREFIX)/include -DSERVERPREFIX=S_ -DHURD_SERVER=1 \
+	    -imacros mig-mutate.h -user /dev/null -header $@ /dev/stdin
 
 %.o: %.c $(HDRS) $(STUBS)
 	$(CC) $(CFLAGS) $(OVERLAYFS_CFLAGS) -c $< -o $@
