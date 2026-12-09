@@ -7,3 +7,6 @@
 /tests/crash
 /overlayfs-fault.static
 /overlayfs-red-*.static
+/*.deb
+/.deb-stage/
+/.deb-stage.*

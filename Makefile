@@ -20,6 +20,43 @@ OVERLAYFS_CFLAGS = -std=gnu11 -Wall -Wextra -fno-strict-aliasing \
 # in-tree translators do.
 BUGADDR = -Wl,-u,argp_program_bug_address -l:libhurdbugaddr.a
 
+# Debian packaging for `make deb`: the variables below are only the
+# interface; the staging, control file and dpkg-deb call live in
+# scripts/make-deb.sh, which can also be run directly.
+PKG_NAME       ?= overlayfs
+PKG_VERSION    ?= 0.1
+PKG_RELEASE    ?= 1
+PKG_ARCH       ?= hurd-amd64
+PKG_SECTION    ?= utils
+DEB_STAGE      ?= .deb-stage
+# PKG_MAINTAINER is deliberately not captured here: with no git
+# identity `$(shell git config ...)` expands to empty strings and
+# `?= ` would freeze that as `<>`, which the script's empty check
+# cannot see.  Leave it unset (or set it) and let the script fall
+# back to git config itself, where the empty case is an error.
+# The others are exported so scripts/make-deb.sh sees the same
+# values make does, without shell quoting (a maintainer name may
+# contain a quote).
+export PKG_NAME PKG_VERSION PKG_RELEASE PKG_ARCH PKG_SECTION
+export DEB_STAGE DEB_FILE DPKG_DEB STRIP CROSS_READELF HURD_PREFIX
+ifdef PKG_MAINTAINER
+export PKG_MAINTAINER
+endif
+# Set on the make command line (or in the environment) to suppress
+# the script's dirty-tree version suffix for a release-style build
+# from a tree with unrelated local changes.
+ifdef PKG_VERSION_OVERRIDE
+export PKG_VERSION_OVERRIDE
+endif
+# No default here: the script names the file from the effective
+# version (dirty-tree suffix included), so the filename always
+# matches the Version: inside.  Set DEB_FILE= to pin a name.
+DPKG_DEB       ?= dpkg-deb
+# Stripping must use the cross strip: this host's strip does not
+# understand a GNU/Hurd ELF.
+STRIP          ?= $(HURD_PREFIX)/bin/x86_64-gnu-strip
+CROSS_READELF  ?= $(HURD_PREFIX)/bin/x86_64-gnu-readelf
+
 # The modules with no Hurd header in them.  `make check` builds them
 # with the host compiler too.
 PURE = merge.c wire.c ino.c
@@ -70,8 +107,23 @@ overlayfs-red-%.static: $(SRCS) $(HDRS) $(STUBS)
 	    -Wl,--start-group $(LIBS:%=-l%) $(LDLIBS) -Wl,--end-group
 
 # Prototypes of the libnetfs RPC routines the overlay replaces.
-%_S.h: mig-mutate.h
-	echo '#include <hurd/$*.defs>' | $(MIG) -n -cc '$(CC) -E -x c' \
+# The explicit prerequisites matter: GNU make drops a pattern rule whose
+# non-existent prerequisites cannot be made, and with no fs_S.h on disk
+# the %.o rule below would be skipped for the builtin one, which knows
+# neither OVERLAYFS_CFLAGS nor the cross include path.  mig-mutate.h
+# must stay listed so a change to it regenerates the stubs.
+fs_S.h: mig-mutate.h
+	echo '#include <hurd/fs.defs>' | $(MIG) -n -cc '$(CC) -E -x c' \
+	    -I$(HURD_PREFIX)/include -DSERVERPREFIX=S_ -DHURD_SERVER=1 \
+	    -imacros mig-mutate.h -prefix netfs_ -sheader $@ /dev/stdin
+
+io_S.h: mig-mutate.h
+	echo '#include <hurd/io.defs>' | $(MIG) -n -cc '$(CC) -E -x c' \
+	    -I$(HURD_PREFIX)/include -DSERVERPREFIX=S_ -DHURD_SERVER=1 \
+	    -imacros mig-mutate.h -prefix netfs_ -sheader $@ /dev/stdin
+
+ifsock_S.h: mig-mutate.h
+	echo '#include <hurd/ifsock.defs>' | $(MIG) -n -cc '$(CC) -E -x c' \
 	    -I$(HURD_PREFIX)/include -DSERVERPREFIX=S_ -DHURD_SERVER=1 \
 	    -imacros mig-mutate.h -prefix netfs_ -sheader $@ /dev/stdin
 
@@ -97,6 +149,14 @@ clean:
 	rm -f $(OBJS) $(STUBS) overlayfs overlayfs.static overlayfs.stats \
 	    overlayfs-fault.static overlayfs-red-nocopyup.static \
 	    overlayfs-red-nowhiteout.static \
-	    tests/check tests/crash
+	    tests/check tests/crash $(PKG_NAME)_*.deb
+	# Also sweep .deb-stage.* left by a killed mktemp staging run.
+	rm -rf $(DEB_STAGE) .deb-stage.*
 
-.PHONY: all check clean
+# Build a Debian binary package (hurd-amd64) carrying the dynamic
+# translator at /hurd/overlayfs.  All packaging logic is in
+# scripts/make-deb.sh; the PKG_* overrides above are exported to it.
+deb: overlayfs
+	./scripts/make-deb.sh
+
+.PHONY: all check clean deb

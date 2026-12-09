@@ -78,6 +78,23 @@ fail.
 The linker warns that libnetfs's `file-exec.o` requires an executable
 stack. The warning comes from libnetfs.
 
+`make deb` (which runs `scripts/make-deb.sh`, also runnable directly)
+builds a Debian binary package for `hurd-amd64` (the arch of
+the hurd-1 toolchain image) holding the dynamic translator at
+`/hurd/overlayfs`, stripped, with its `README.md` and `LICENSE` as
+`/usr/share/doc/overlayfs/`.  The package is named
+`overlayfs_<version>-1_hurd-amd64.deb` and declares no helper scripts,
+because a Hurd translator needs none: nothing is started at boot.  Its
+`Depends` names `hurd-libs0.3` and `libc0.3`, the packages that hold the
+libraries the dynamic binary links against on a Debian GNU/Hurd system;
+there is no `dpkg-shlibdeps` for a GNU/Hurd ELF on the build host, so the
+list is written by hand.  The version is `PKG_VERSION` (`0.1`) with a
+`+git<date>.<commit>` suffix when the tree is dirty, so a development
+package never looks like a release one; pass `PKG_VERSION=` to override
+it.  Install it in the guest with `dpkg -i` and mount as below.  The
+static binary stays useful for a bare copy onto a system without the
+Hurd libraries installed.
+
 ## Use
 
 Copy `overlayfs.static` to `/hurd/overlayfs` on the Hurd system.
