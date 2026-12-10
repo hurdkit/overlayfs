@@ -88,13 +88,28 @@ netfs_S_file_exec_paths (struct protid *cred,
      on: the registered child auth for child citizens, this
      translator's own handle otherwise (see the file header). */
   auth_t exec_auth;
+  /* Exec server chosen above for the forward at the end. */
+  file_t execsrv;
 
   if (!cred)
     return EOPNOTSUPP;
 
-  if (_netfs_exec == MACH_PORT_NULL)
-    _netfs_exec = file_name_lookup (_SERVERS_EXEC, 0, 0);
-  if (_netfs_exec == MACH_PORT_NULL)
+  /* The exec server to forward to: the child's own exec server
+     when one was discovered at fsys_init registration (reauth.c),
+     else a /servers/exec lookup from this task's root -- which is
+     the TOP exec server while the overlay runs at the top level.
+     Forwarding a child citizen's exec there wedges its handler
+     threads on the child's file protid (auth mismatch in the
+     loading path), so the child port is preferred whenever a
+     child auth handle is registered. */
+  execsrv = reauth_child_exec ();
+  if (execsrv == MACH_PORT_NULL)
+    {
+      if (_netfs_exec == MACH_PORT_NULL)
+	_netfs_exec = file_name_lookup (_SERVERS_EXEC, 0, 0);
+      execsrv = _netfs_exec;
+    }
+  if (execsrv == MACH_PORT_NULL)
     return EOPNOTSUPP;
 
   if ((cred->po->openstat & O_EXEC) == 0)
@@ -190,7 +205,7 @@ netfs_S_file_exec_paths (struct protid *cred,
      process!  */
   cred_right = ports_get_send_right (cred);
 #ifdef HAVE_EXEC_EXEC_PATHS
-  err = exec_exec_paths (_netfs_exec,
+  err = exec_exec_paths (execsrv,
 			 right, MACH_MSG_TYPE_COPY_SEND,
 			 task, flags, path, abspath,
 			 argv, argvlen, envp, envplen,
@@ -203,7 +218,7 @@ netfs_S_file_exec_paths (struct protid *cred,
   /* For backwards compatibility.  Just drop it when we kill exec_exec.  */
   if (err == MIG_BAD_ID)
 #endif
-    err = exec_exec (_netfs_exec,
+    err = exec_exec (execsrv,
 		     right, MACH_MSG_TYPE_COPY_SEND,
 		     task, flags, argv, argvlen, envp, envplen,
 		     fds, MACH_MSG_TYPE_COPY_SEND, fdslen,

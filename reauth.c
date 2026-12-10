@@ -27,17 +27,20 @@
 
 #include <stdbool.h>
 #include <pthread.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <hurd/auth.h>
+#include <hurd/fs.h>
 #include <hurd/fsys.h>
 #include <hurd/iohelp.h>
 #include "fsys_reply_U.h"	/* fsys_init_reply (libnetfs reply stubs) */
 #include <hurd/netfs.h>
 #include <mach.h>
 #include <mach/task_notify.h>
+#include <mach/task_special_ports.h>
 #include <refcount.h>
 
 /* Child auth handle registered via fsys_init (--child-auth-handle),
@@ -72,6 +75,26 @@ mach_port_t
 reauth_child_proc (void)
 {
   return child_proc_handle;
+}
+
+/* Child exec-server file port (see reauth.h).  Discovered by the
+   namespace registration thread below; read by exec.c on the
+   file_exec_paths hot path, so it is a plain load with no lock
+   (set once per registration, replaced only on re-registration;
+   a torn read at worst forwards one exec to the previous child's
+   exec server, which is dead and fails cleanly). */
+static mach_port_t child_exec_handle = MACH_PORT_NULL;
+
+void
+reauth_set_child_exec (mach_port_t handle)
+{
+  child_exec_handle = handle;
+}
+
+mach_port_t
+reauth_child_exec (void)
+{
+  return child_exec_handle;
 }
 
 /* HURD_PID_KERNEL (hurd/include/pids.h): the kernel task's pid in
@@ -177,6 +200,88 @@ register_namespace_thread (void *arg)
 	  mach_port_deallocate (mach_task_self (), kproc);
 	  if (MACH_PORT_VALID (ktask))
 	    mach_port_deallocate (mach_task_self (), ktask);
+	  /* Discover the child's exec server for exec.c: forwarding
+	     file_exec_paths to a /servers/exec lookup from this task's
+	     root reaches the TOP exec server, whose handlers then
+	     reauthenticate the child's ports against the top auth and
+	     wedge (observed: top exec threads parked in mach_msg send
+	     on the child's file protid, child exec idle).  The child's
+	     exec task is in the child proc table.  Its bootstrap port
+	     is the bootstrap fs's execboot port, whose only RPC is
+	     fsys_startup: that returns the underlying /servers/exec
+	     node on the bootstrap root (libdiskfs
+	     diskfs_execboot_fsys_startup), which is exactly the node
+	     file_get_translator_cntl needs to reach the exec server's
+	     control port, and fsys_getroot on that control yields the
+	     exec root protid -- the same handoff libdiskfs boot-start.c
+	     performs at bootstrap.  Best-effort: on any failure exec.c
+	     falls back to the top lookup. */
+	  {
+	    pid_t epid;
+	    for (epid = 1; epid <= 64; epid++)
+	      {
+		char *eargs = NULL;
+		mach_msg_type_number_t elen = 0;
+		bool isexec = proc_getprocargs (child_proc, epid, &eargs, &elen) == 0
+		  && eargs && (strncmp (eargs, "/hurd/exec", 10) == 0
+			       || strncmp (eargs, "exec", 4) == 0);
+		if (eargs)
+		  vm_deallocate (mach_task_self (), (vm_address_t) eargs, elen);
+		if (!isexec)
+		  continue;
+		{
+		  task_t etask = MACH_PORT_NULL;
+		  mach_port_t eboot = MACH_PORT_NULL, enode = MACH_PORT_NULL;
+		  mach_port_t ectl = MACH_PORT_NULL, eroot = MACH_PORT_NULL;
+		  mach_port_t dummy = MACH_PORT_NULL;
+		  uid_t idlist[3] = { 0, 0, 0 };
+		  retry_type eretry;
+		  string_t ename;
+		  err = proc_pid2task (child_proc, epid, &etask);
+		  if (err)
+		    continue;
+		  err = task_get_special_port (etask, TASK_BOOTSTRAP_PORT,
+					       &eboot);
+		  mach_port_deallocate (mach_task_self (), etask);
+		  if (err || !MACH_PORT_VALID (eboot))
+		    continue;
+		  /* fsys_startup stores the ctl we hand it in a now-dead
+		     libdiskfs static; give it a real (unused) port. */
+		  mach_port_allocate (mach_task_self (),
+				      MACH_PORT_RIGHT_RECEIVE, &dummy);
+		  mach_port_insert_right (mach_task_self (), dummy, dummy,
+					  MACH_MSG_TYPE_MAKE_SEND);
+		  err = fsys_startup (eboot, 0, dummy, MACH_MSG_TYPE_COPY_SEND,
+				      &enode);
+		  mach_port_deallocate (mach_task_self (), dummy);
+		  mach_port_deallocate (mach_task_self (), eboot);
+		  if (err || !MACH_PORT_VALID (enode))
+		    continue;
+		  err = file_get_translator_cntl (enode, &ectl);
+		  if (err || !MACH_PORT_VALID (ectl))
+		    {
+		      mach_port_deallocate (mach_task_self (), enode);
+		      continue;
+		    }
+		  err = fsys_getroot (ectl, enode, MACH_MSG_TYPE_COPY_SEND,
+				      idlist, 3, idlist, 3, 0,
+				      &eretry, ename, &eroot);
+		  mach_port_deallocate (mach_task_self (), ectl);
+		  mach_port_deallocate (mach_task_self (), enode);
+		  if (!err && MACH_PORT_VALID (eroot)
+		      && eretry == FS_RETRY_NORMAL && ename[0] == '\0')
+		    {
+		      if (child_exec_handle != MACH_PORT_NULL)
+			mach_port_deallocate (mach_task_self (),
+					      child_exec_handle);
+		      child_exec_handle = eroot;
+		    }
+		  else if (MACH_PORT_VALID (eroot))
+		    mach_port_deallocate (mach_task_self (), eroot);
+		  break;
+		}
+	      }
+	  }
 	  return NULL;
 	}
       {
