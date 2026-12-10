@@ -1,5 +1,6 @@
 *.o
 *_S.h
+*_U.h
 /overlayfs
 /overlayfs.static
 /overlayfs.stats

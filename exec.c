@@ -56,6 +56,31 @@
    Lazily resolved below exactly as libnetfs does. */
 file_t _netfs_exec;
 
+/* Cached TOP exec-server handle (see the selection block in
+   netfs_S_file_exec_paths).  Invalidated when a forward fails with
+   a dead-destination error: the top exec server restarted
+   underneath us, and without invalidation every later exec would
+   wedge on the dead port until this translator restarts.  The
+   child handle needs no such logic: reauth.c replaces it on
+   re-registration and the old child's exec fails cleanly. */
+static file_t
+top_exec_cached (void)
+{
+  if (_netfs_exec == MACH_PORT_NULL)
+    _netfs_exec = file_name_lookup (_SERVERS_EXEC, 0, 0);
+  return _netfs_exec;
+}
+
+static void
+top_exec_invalidate (file_t stale)
+{
+  if (_netfs_exec == stale)
+    {
+      mach_port_deallocate (mach_task_self (), _netfs_exec);
+      _netfs_exec = MACH_PORT_NULL;
+    }
+}
+
 kern_return_t
 netfs_S_file_exec_paths (struct protid *cred,
 			 task_t task,
@@ -104,11 +129,7 @@ netfs_S_file_exec_paths (struct protid *cred,
      child auth handle is registered. */
   execsrv = reauth_child_exec ();
   if (execsrv == MACH_PORT_NULL)
-    {
-      if (_netfs_exec == MACH_PORT_NULL)
-	_netfs_exec = file_name_lookup (_SERVERS_EXEC, 0, 0);
-      execsrv = _netfs_exec;
-    }
+    execsrv = top_exec_cached ();
   if (execsrv == MACH_PORT_NULL)
     return EOPNOTSUPP;
 
@@ -227,6 +248,13 @@ netfs_S_file_exec_paths (struct protid *cred,
 		     intarray, intarraylen,
 		     deallocnames, deallocnameslen,
 		     destroynames, destroynameslen);
+
+  /* A dead TOP exec server must not poison the cache forever (see
+     top_exec_invalidate).  Child-handle failures are not cached
+     here: reauth.c owns that handle's lifecycle. */
+  if ((err == MACH_SEND_INVALID_DEST || err == MIG_SERVER_DIED)
+      && execsrv == _netfs_exec)
+    top_exec_invalidate (execsrv);
 
   mach_port_deallocate (mach_task_self (), right);
   mach_port_deallocate (mach_task_self (), cred_right);

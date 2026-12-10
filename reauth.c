@@ -104,6 +104,83 @@ reauth_child_exec (void)
    S_mach_notify_new_task handler accepts only that port. */
 #define CHILD_HURD_PID_KERNEL 3
 
+/* Upper pid bound for the child-proc table scans in
+   register_namespace_thread (kernel pid, startup pid, exec pid).
+   Early boot assigns low pids, but a registration that races a
+   busy child (gate pool refilling while earlier children run)
+   can see the exec server at a much higher pid; 64 truncated
+   exec discovery and exec.c silently fell back to the TOP exec
+   server, wedging child execs.  1024 covers any plausible child
+   population (gate MAX_SLOTS is 255) at the cost of ESRCH replies
+   for empty pids, which are cheap.  All three scans share this
+   bound so they cannot drift apart. */
+#define CHILD_PROC_SCAN_MAX_PID 1024
+
+/* True when ARGS (proc_getprocargs output: NUL-separated argv,
+   LEN bytes) has argv0 exactly NAME, optionally also matching
+   DIR/NAME.  Exact match on the NUL terminator (not a prefix)
+   so "/hurd/executor" does not match "/hurd/exec" and a bare
+   "exec" does not match "execute-foo".  Both forms are needed
+   because the exec server appears as "/hurd/exec.static" when
+   started by bootstrap and as a bare "exec" when found via the
+   /servers/exec translated node. */
+static bool
+argv0_is (const char *args, mach_msg_type_number_t len,
+	  const char *name, const char *dir_name)
+{
+  size_t nlen = strlen (name);
+  if (len > nlen && strncmp (args, name, nlen) == 0 && args[nlen] == '\0')
+    return true;
+  if (dir_name)
+    {
+      size_t dlen = strlen (dir_name);
+      if (len > dlen && strncmp (args, dir_name, dlen) == 0
+	  && args[dlen] == '\0')
+	return true;
+    }
+  return false;
+}
+
+/* First pid in CHILD_PROC whose argv0 exactly matches one of
+   NAMES[0..NNAMES) (or NAMES[i] with a "/" basename form via
+   argv0_is's dir_name arm), or -1.  One scan loop for the kernel,
+   startup and exec discoveries below: each used to hand-roll the
+   proc_getprocargs + vm_deallocate dance, and a missed deallocate
+   leaked the args buffer per pid per retry.  Empty pids answer
+   ESRCH and are skipped. */
+static pid_t
+find_pid_by_argv0_from (mach_port_t child_proc,
+			const char *const *names, size_t nnames,
+			pid_t start_pid)
+{
+  pid_t pid;
+  for (pid = start_pid; pid <= CHILD_PROC_SCAN_MAX_PID; pid++)
+    {
+      char *args = NULL;
+      mach_msg_type_number_t len = 0;
+      bool match = false;
+      size_t i;
+      if (proc_getprocargs (child_proc, pid, &args, &len) == 0 && args)
+	{
+	  for (i = 0; i < nnames; i++)
+	    if (argv0_is (args, len, names[i], NULL))
+	      { match = true; break; }
+	}
+      if (args)
+	vm_deallocate (mach_task_self (), (vm_address_t) args, len);
+      if (match)
+	return pid;
+    }
+  return -1;
+}
+
+static pid_t
+find_pid_by_argv0 (mach_port_t child_proc,
+		   const char *const *names, size_t nnames)
+{
+  return find_pid_by_argv0_from (child_proc, names, nnames, 1);
+}
+
 /* Register this task as a member of the child's task namespace in
    the TOP proc server: proc_make_task_namespace on our own proc
    entry, with the child proc server's kernel-proc port as the
@@ -138,20 +215,16 @@ register_namespace_thread (void *arg)
       error_t err = 0;
       pid_t pid;
 
-      for (pid = 1; pid <= 64 && !kproc; pid++)
-	{
-	  char *args = NULL;
-	  mach_msg_type_number_t len = 0;
-	  if (proc_getprocargs (child_proc, pid, &args, &len) == 0
-	      && args && strncmp (args, "gnumach", 7) == 0)
-	    {
-	      err = proc_pid2task (child_proc, pid, &ktask);
-	      if (!err)
-		err = proc_task2proc (child_proc, ktask, &kproc);
-		}
-	  if (args)
-	    vm_deallocate (mach_task_self (), (vm_address_t) args, len);
-	}
+      {
+	const char *const kernel_names[] = { "gnumach" };
+	pid = find_pid_by_argv0 (child_proc, kernel_names, 1);
+	if (pid > 0)
+	  {
+	    err = proc_pid2task (child_proc, pid, &ktask);
+	    if (!err)
+	      err = proc_task2proc (child_proc, ktask, &kproc);
+	  }
+      }
       if (kproc)
 	{
 	  mach_port_t myproc = getproc ();
@@ -163,17 +236,12 @@ register_namespace_thread (void *arg)
 	     the parent up by task and fails ESRCH).  The notification
 	     port must be the child proc server's kernel proc port. */
 	  mach_port_t startup_task = MACH_PORT_NULL;
-	  pid_t spid;
-	  for (spid = 1; spid <= 64 && startup_task == MACH_PORT_NULL; spid++)
-	    {
-	      char *args = NULL;
-	      mach_msg_type_number_t len = 0;
-	      if (proc_getprocargs (child_proc, spid, &args, &len) == 0
-		  && args && strncmp (args, "/hurd/startup", 13) == 0)
-		proc_pid2task (child_proc, spid, &startup_task);
-	      if (args)
-		vm_deallocate (mach_task_self (), (vm_address_t) args, len);
-	    }
+	  {
+	    const char *const startup_names[] = { "/hurd/startup" };
+	    pid_t spid = find_pid_by_argv0 (child_proc, startup_names, 1);
+	    if (spid > 0)
+	      proc_pid2task (child_proc, spid, &startup_task);
+	  }
 	  if (startup_task != MACH_PORT_NULL)
 	    {
 	      mach_port_mod_refs (mach_task_self (), mach_task_self (),
@@ -217,18 +285,22 @@ register_namespace_thread (void *arg)
 	     performs at bootstrap.  Best-effort: on any failure exec.c
 	     falls back to the top lookup. */
 	  {
+	    /* Exact argv0 candidates: "/hurd/exec.static"
+	       (bootstrap-started), "/hurd/exec", and bare "exec"
+	       (via the /servers/exec node).  A prefix match on
+	       "exec" also caught unrelated procs whose argv0 merely
+	       starts with those letters.  The from-scan preserves
+	       the try-each-candidate semantics: a pid whose
+	       bootstrap handoff fails falls through to the next. */
+	    static const char *const exec_names[] = {
+	      "/hurd/exec.static", "/hurd/exec", "exec"
+	    };
 	    pid_t epid;
-	    for (epid = 1; epid <= 64; epid++)
+	    for (epid = find_pid_by_argv0_from (child_proc, exec_names, 3, 1);
+		 epid > 0;
+		 epid = find_pid_by_argv0_from (child_proc, exec_names, 3,
+					       epid + 1))
 	      {
-		char *eargs = NULL;
-		mach_msg_type_number_t elen = 0;
-		bool isexec = proc_getprocargs (child_proc, epid, &eargs, &elen) == 0
-		  && eargs && (strncmp (eargs, "/hurd/exec", 10) == 0
-			       || strncmp (eargs, "exec", 4) == 0);
-		if (eargs)
-		  vm_deallocate (mach_task_self (), (vm_address_t) eargs, elen);
-		if (!isexec)
-		  continue;
 		{
 		  task_t etask = MACH_PORT_NULL;
 		  mach_port_t eboot = MACH_PORT_NULL, enode = MACH_PORT_NULL;
@@ -309,6 +381,29 @@ struct child_reauth_args
   mach_msg_type_number_t nuids, ngids;
 };
 
+/* Drop one ref on A (relay thread or caller); frees A and its id
+   copies at zero.  Caller must NOT hold a->lock.  Returns true when
+   A was freed (the pointer is then dangling). */
+static bool
+child_reauth_release (struct child_reauth_args *a)
+{
+  bool freed = false;
+  pthread_mutex_lock (&a->lock);
+  if (--a->refs == 0)
+    {
+      pthread_mutex_unlock (&a->lock);
+      free (a->uids);
+      free (a->gids);
+      pthread_mutex_destroy (&a->lock);
+      pthread_cond_destroy (&a->done_cond);
+      free (a);
+      freed = true;
+    }
+  else
+    pthread_mutex_unlock (&a->lock);
+  return freed;
+}
+
 /* Complete the rendezvous against the child auth.  Blocks until a
    client authenticates on the child auth (or the rendezvous dies).
    The ids returned are the child's view of the user (its own root
@@ -372,20 +467,13 @@ child_reauth_thread (void *arg)
 			    nagids * sizeof (uid_t));
   mach_port_deallocate (mach_task_self (), a->rend_port);
   mach_port_deallocate (mach_task_self (), a->newright);
+  /* The thread held its own +1 ref on the child auth handle (taken
+     at spawn, like rend/newright) so a concurrent fsys_init
+     re-registration deallocating the global cannot strand it. */
+  mach_port_deallocate (mach_task_self (), a->child_auth);
   /* Drop the thread's ref; the caller drops its own when done
      adopting (see netfs_S_io_reauthenticate). */
-  pthread_mutex_lock (&a->lock);
-  if (--a->refs == 0)
-    {
-      pthread_mutex_unlock (&a->lock);
-      free (a->uids);
-      free (a->gids);
-      pthread_mutex_destroy (&a->lock);
-      pthread_cond_destroy (&a->done_cond);
-      free (a);
-    }
-  else
-    pthread_mutex_unlock (&a->lock);
+  child_reauth_release (a);
   return NULL;
 }
 
@@ -448,6 +536,8 @@ netfs_S_io_reauthenticate (struct protid *user, mach_port_t rend_port)
 			      MACH_PORT_RIGHT_SEND, 1);
 	  mach_port_mod_refs (mach_task_self (), newright,
 			      MACH_PORT_RIGHT_SEND, 1);
+	  mach_port_mod_refs (mach_task_self (), child_auth_handle,
+			      MACH_PORT_RIGHT_SEND, 1);
 	  a->rend_port = rend_port;
 	  a->newright = newright;
 	  if (pthread_create (&th, NULL, child_reauth_thread, a) == 0)
@@ -456,6 +546,7 @@ netfs_S_io_reauthenticate (struct protid *user, mach_port_t rend_port)
 	    {
 	      mach_port_deallocate (mach_task_self (), rend_port);
 	      mach_port_deallocate (mach_task_self (), newright);
+	      mach_port_deallocate (mach_task_self (), child_auth_handle);
 	      pthread_mutex_destroy (&a->lock);
 	      pthread_cond_destroy (&a->done_cond);
 	      free (a);
@@ -492,35 +583,20 @@ netfs_S_io_reauthenticate (struct protid *user, mach_port_t rend_port)
 	  idvec_set_ids (newpi->user->uids, a->uids, a->nuids);
 	  idvec_set_ids (newpi->user->gids, a->gids, a->ngids);
 	}
+      /* The adoption copied the ids into newpi->user; drop the
+	 relay's copies (still lock-held for nuids stability). */
       free (a->uids);
       free (a->gids);
       a->uids = a->gids = NULL;
-      if (--a->refs == 0)
-	{
-	  pthread_mutex_unlock (&a->lock);
-	  pthread_mutex_destroy (&a->lock);
-	  pthread_cond_destroy (&a->done_cond);
-	  free (a);
-	  a = NULL;
-	}
-      else
-	pthread_mutex_unlock (&a->lock);
+      a->nuids = a->ngids = 0;
+      pthread_mutex_unlock (&a->lock);
+      if (child_reauth_release (a))
+	a = NULL;
     }
   else if (a)
     {
-      pthread_mutex_lock (&a->lock);
-      if (--a->refs == 0)
-	{
-	  pthread_mutex_unlock (&a->lock);
-	  free (a->uids);
-	  free (a->gids);
-	  pthread_mutex_destroy (&a->lock);
-	  pthread_cond_destroy (&a->done_cond);
-	  free (a);
-	  a = NULL;
-	}
-      else
-	pthread_mutex_unlock (&a->lock);
+      if (child_reauth_release (a))
+	a = NULL;
     }
 
   pthread_mutex_lock (&user->po->np->lock);
