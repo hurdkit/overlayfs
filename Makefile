@@ -141,6 +141,9 @@ fsys_reply_U.h: mig-mutate.h
 check: tests/check tests/crash
 	tests/check
 	tests/crash
+ifdef HURD
+	./check-upstream.sh "$(HURD)"
+endif
 
 tests/check: tests/check.c $(PURE) overlayfs.h layer.h merge.h ino.h
 	$(HOSTCC) -std=gnu11 -Wall -Wextra -g -O1 -D_GNU_SOURCE \

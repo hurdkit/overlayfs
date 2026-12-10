@@ -1,0 +1,24 @@
+# Overlayfs override files
+
+Five files pre-empt libnetfs/libfshelp symbols so a subhurd child
+can be served by this top-level translator. Three are deliberate
+near-copies of upstream Hurd files; two are original.
+
+| File | Upstream twin | Local delta |
+|---|---|---|
+| `autostart.c` | `libfshelp/start-translator-long.c` | Child proc/auth substitution for autostarted translators; procfs-scoped CRDIR/stderr relay cover; ESRCH fallback to top pair; 30s startup bound |
+| `fetch-root.c` | `libfshelp/fetch-root.c` | Cancellation disabled around the fetch (a cancelled fetch strands TRANSBOX_STARTING forever) |
+| `exec.c` | `libnetfs/file-exec.c` | Child auth handle for pre-exec reauth; child exec-server routing; dead-top-exec cache invalidation |
+| `reauth.c` | (original) | Cross-auth `io_reauthenticate` relay; child proc namespace registration; child exec discovery |
+| `dead-name.c` | (original) | Retained-node teardown sweep on translator death |
+
+## Rebasing against a new Hurd
+
+1. `make check-upstream HURD=<new tree>` — fails listing every
+   twin that changed since the recorded sync (`UPSTREAM-HASHES`).
+2. For each drifted twin: `diff -u <twin> <local>` and port any
+   upstream fix the local delta did not already cover (the local
+   delta is documented in each file header; the diff beyond the
+   header is the delta).
+3. Rebuild, `make check`, then update `UPSTREAM-HASHES` hashes
+   (and the sync commit noted there) in the same commit.

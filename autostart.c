@@ -1,3 +1,23 @@
+/*
+   Copyright (C) 1995, 1996, 1999, 2000, 2002, 2004, 2010 Free Software Foundation, Inc.
+   Written by Miles Bader and Michael I. Bushnell.
+
+   This file is part of the GNU Hurd.
+
+   The GNU Hurd is free software; you can redistribute it and/or
+   modify it under the terms of the GNU General Public License as
+   published by the Free Software Foundation; either version 2, or
+   (at your option) any later version.
+
+   The GNU Hurd is distributed in the hope that it will be useful, but
+   WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+   General Public License for more details.
+
+   You should have received a copy of the GNU General Public License
+   along with this program; if not, write to the Free Software
+   Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA. */
+
 /* autostart.c - fshelp_start_translator_long override: child
    proc/auth for autostarted translators.
 
@@ -177,9 +197,10 @@ service_fsys_startup (fshelp_open_fn_t underlying_open_fn, void *cookie,
      proc relay) held the receive forever and stranded the fetch.
      The NO_SENDERS watch above covers clean death; this covers a
      live-but-stuck task.  30s is far beyond a healthy startup. */
+  /* Always time-bounded (see the comment above): MACH_RCV_TIMEOUT
+     unconditionally, with the 30s default when the caller gave 0. */
   err = mach_msg (&request.head, (MACH_RCV_MSG | MACH_RCV_INTERRUPT
-				  | ((timeout ? timeout : 30000)
-				     ? MACH_RCV_TIMEOUT : 0)),
+				  | MACH_RCV_TIMEOUT),
 		  0, sizeof(request), port, timeout ? timeout : 30000,
 		  MACH_PORT_NULL);
   if (err == MACH_RCV_TIMED_OUT)
@@ -277,9 +298,12 @@ fshelp_start_translator_long (fshelp_open_fn_t underlying_open_fn,
   int substituted_auth = 0;
   int substituted_proc = 0;
 
-  assert_backtrace (ports_len > INIT_PORT_BOOTSTRAP);
-  assert_backtrace (ports_type == MACH_MSG_TYPE_COPY_SEND);
-  assert_backtrace (fds_type == MACH_MSG_TYPE_COPY_SEND);
+  /* Message-shape invariants (upstream asserts here): a malformed
+     call must fail this fetch, not abort the whole translator. */
+  if (ports_len <= INIT_PORT_BOOTSTRAP
+      || ports_type != MACH_MSG_TYPE_COPY_SEND
+      || fds_type != MACH_MSG_TYPE_COPY_SEND)
+    return EINVAL;
 
   /* Child proc+auth substitution (see the file header): the
      autostarted translator becomes a citizen of the registered

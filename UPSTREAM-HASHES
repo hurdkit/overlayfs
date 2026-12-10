@@ -1,0 +1,11 @@
+# Upstream twins of the override files, recorded at last sync.
+# Format: sha256  offset-path-from-hurd-root  local-file
+# `make check-upstream HURD=...` recomputes the upstream side and
+# fails if any upstream file changed since the recorded sync --
+# the moment to re-diff the override against its new twin weighted
+# by the upstream diff (see README.overrides).
+#
+# Upstream tree: hurdkit-4/3p/hurd @ c9ca1eb6 (2026-12-10 sync)
+31237729cc6dc037f5dee968a4b18bdb4263de0d3fae30dad23c4a4cc1abbd26  libfshelp/start-translator-long.c  autostart.c
+082fa5609436d52bf708024387438ee6f2569cac266439698fcc451b0e97da90  libfshelp/fetch-root.c  fetch-root.c
+d02fca7cc38bb5f180a749f4ffab624aab96638e1520331509c49c707bb9aed7  libnetfs/file-exec.c  exec.c

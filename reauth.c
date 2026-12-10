@@ -1,3 +1,22 @@
+/*
+   Copyright (C) 2026 Free Software Foundation, Inc.
+
+   This file is part of the GNU Hurd.
+
+   The GNU Hurd is free software; you can redistribute it and/or
+   modify it under the terms of the GNU General Public License as
+   published by the Free Software Foundation; either version 2, or
+   (at your option) any later version.
+
+   The GNU Hurd is distributed in the hope that it will be useful, but
+   WITHOUT ANY WARRANTY; without even the implied warranty of
+   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+   General Public License for more details.
+
+   You should have received a copy of the GNU General Public License
+   along with this program; if not, write to the Free Software
+   Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA. */
+
 /* reauth.c - Cross-auth io_reauthenticate relay (subhurd overlay plan,
    pending cross-auth fix).
 
@@ -502,7 +521,17 @@ netfs_S_io_reauthenticate (struct protid *user, mach_port_t rend_port)
     }
 
   newright = ports_get_send_right (newpi);
-  assert_backtrace (newright != MACH_PORT_NULL);
+  if (newright == MACH_PORT_NULL)
+    {
+      /* OOM/resource exhaustion: fail this reauth, do not abort the
+	 translator (upstream asserts here).  newpi was made under
+	 the node lock above; release it and the peropen ref. */
+      error_t nerr = errno ? errno : ENOMEM;
+      ports_port_deref (newpi);
+      refcount_deref (&user->po->refcnt);
+      pthread_mutex_unlock (&user->po->np->lock);
+      return nerr;
+    }
 
   /* Release the node lock while blocking on the auth servers and
      the client. */
