@@ -368,25 +368,38 @@ fshelp_start_translator_long (fshelp_open_fn_t underlying_open_fn,
 	   auth only, wedging the nested fetch in
 	   auth_user_authenticate forever (observed: procfs
 	   fetching /hurd/magic for /proc/self, session child
-	   parked in dir_lookup behind it).  Scoped to procfs for
-	   now: it is the only autostarted translator that fetches
-	   at lookup time (magic nodes), and swapping CRDIR for
-	   the socket servers broke their startup lookups through
-	   it.  Best-effort: on any failure the inherited ports
-	   stay (degraded, not fatal). */
+	   parked in dir_lookup behind it).  Applied to every
+	   substituted translator, not just procfs: any of them may
+	   fetch at lookup time.  (An earlier procfs-only scoping
+	   existed because a general swap broke socket-server
+	   startup; the defects were in this block, not the idea:
+	   the peropen root_parent port was borrowed without a
+	   reference -- it dangles once fetch_root's caller drops
+	   its CWDIR copy, breaking `..' through the swapped CRDIR
+	   -- and the peropen was O_READ-only, unlike getroot's
+	   caller flags.  Both are fixed below: +1 ref on
+	   root_parent, O_RDWR flags.)  Best-effort: on any failure
+	   the inherited ports stay (degraded, not fatal). */
 	if (ports_len > INIT_PORT_CRDIR && netfs_root_node
-	    && name && strcmp (name, "/hurd/procfs") == 0)
+	    && ports_len > INIT_PORT_CWDIR
+	    && ports[INIT_PORT_CWDIR] != MACH_PORT_NULL)
 	  {
 	    struct iouser *rootuser = NULL;
 	    struct peropen *rootpo = NULL;
 	    struct protid *rootpi = NULL;
 	    struct peropen rootctx =
 	      { .root_parent = ports[INIT_PORT_CWDIR] };
+	    /* The peropen owns its root_parent reference (libnetfs
+	       getroot consumes the dotdot right); take our own +1
+	       so the caller's CWDIR copy can be dropped freely. */
+	    mach_port_mod_refs (mach_task_self (),
+				ports[INIT_PORT_CWDIR],
+				MACH_PORT_RIGHT_SEND, 1);
 	    error_t rerr = iohelp_create_simple_iouser (&rootuser, 0, 0);
 	    if (!rerr)
 	      {
 		pthread_mutex_lock (&netfs_root_node->lock);
-		rootpo = netfs_make_peropen (netfs_root_node, O_READ,
+		rootpo = netfs_make_peropen (netfs_root_node, O_RDWR,
 					     &rootctx);
 		if (!rootpo)
 		  rerr = errno;
@@ -434,8 +447,15 @@ fshelp_start_translator_long (fshelp_open_fn_t underlying_open_fn,
 		  }
 		if (rootuser)
 		  iohelp_free_iouser (rootuser);
-		if (rerr && rootpo)
-		  netfs_release_peropen (rootpo);
+		if (rerr)
+		  {
+		    /* Swap failed: drop the root_parent ref taken
+		       above (on success the peropen owns it). */
+		    mach_port_deallocate (mach_task_self (),
+					  ports[INIT_PORT_CWDIR]);
+		    if (rootpo)
+		      netfs_release_peropen (rootpo);
+		  }
 	      }
 	  }
       }
