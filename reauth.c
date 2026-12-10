@@ -25,7 +25,9 @@
 
 #include "reauth.h"
 
+#include <stdbool.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -35,6 +37,7 @@
 #include "fsys_reply_U.h"	/* fsys_init_reply (libnetfs reply stubs) */
 #include <hurd/netfs.h>
 #include <mach.h>
+#include <mach/task_notify.h>
 #include <refcount.h>
 
 /* Child auth handle registered via fsys_init (--child-auth-handle),
@@ -53,18 +56,162 @@ reauth_child_auth (void)
   return child_auth_handle;
 }
 
+/* Child proc handle registered via fsys_init, or MACH_PORT_NULL.
+   Used as INIT_PORT_PROC when autostarting translators (autostart.c)
+   so they are parented by the child's proc server and inherit the
+   child's privileged ports (notably the boot device master). */
+static mach_port_t child_proc_handle = MACH_PORT_NULL;
+
+void
+reauth_set_child_proc (mach_port_t handle)
+{
+  child_proc_handle = handle;
+}
+
+mach_port_t
+reauth_child_proc (void)
+{
+  return child_proc_handle;
+}
+
+/* HURD_PID_KERNEL (hurd/include/pids.h): the kernel task's pid in
+   any proc server's table.  The child proc server registers for
+   new-task notifications on its kernel proc entry's port
+   (proc/main.c register_new_task_notification), and its
+   S_mach_notify_new_task handler accepts only that port. */
+#define CHILD_HURD_PID_KERNEL 3
+
+/* Register this task as a member of the child's task namespace in
+   the TOP proc server: proc_make_task_namespace on our own proc
+   entry, with the child proc server's kernel-proc port as the
+   notification target.  The top proc server then relays
+   mach_notify_new_task for tasks this task creates (autostarted
+   translators) directly to the child proc server, which creates
+   their proc records -- without this, the child's proc server
+   cannot discover tasks created by this (top-level) task: its
+   pseudo host-priv pset enumeration only reaches tasks boot has
+   relayed, and proc_task2proc there fails ESRCH.  Best-effort and
+   idempotent (EBUSY on re-registration): on any failure autostart
+   simply keeps the top-level proc/auth behaviour.  Runs on a
+   detached thread; reads child_proc_handle under no lock (set
+   once before creation, replaced only on re-registration). */
+static void *
+register_namespace_thread (void *arg)
+{
+  mach_port_t child_proc = child_proc_handle;
+  int attempt;
+
+  (void) arg;
+  if (child_proc == MACH_PORT_NULL)
+    return NULL;
+  /* The kernel task's pid in the child proc server is not fixed
+     (the header value is for the main Hurd): find it by scanning
+     proc args for the canonical "gnumach" argv that
+     frob_kernel_process installs, retrying briefly because
+     registration races startup's frob step. */
+  for (attempt = 0; attempt < 60; attempt++)
+    {
+      mach_port_t ktask = MACH_PORT_NULL, kproc = MACH_PORT_NULL;
+      error_t err = 0;
+      pid_t pid;
+
+      for (pid = 1; pid <= 64 && !kproc; pid++)
+	{
+	  char *args = NULL;
+	  mach_msg_type_number_t len = 0;
+	  if (proc_getprocargs (child_proc, pid, &args, &len) == 0
+	      && args && strncmp (args, "gnumach", 7) == 0)
+	    {
+	      err = proc_pid2task (child_proc, pid, &ktask);
+	      if (!err)
+		err = proc_task2proc (child_proc, ktask, &kproc);
+		}
+	  if (args)
+	    vm_deallocate (mach_task_self (), (vm_address_t) args, len);
+	}
+      if (kproc)
+	{
+	  mach_port_t myproc = getproc ();
+	  /* First teach the child proc server about THIS task: relay
+	     a new-task notification for ourselves with the child's
+	     startup task as parent (known to the child proc server).
+	     Without a record here, the child proc server drops the
+	     top-level relay for tasks we create (its handler looks
+	     the parent up by task and fails ESRCH).  The notification
+	     port must be the child proc server's kernel proc port. */
+	  mach_port_t startup_task = MACH_PORT_NULL;
+	  pid_t spid;
+	  for (spid = 1; spid <= 64 && startup_task == MACH_PORT_NULL; spid++)
+	    {
+	      char *args = NULL;
+	      mach_msg_type_number_t len = 0;
+	      if (proc_getprocargs (child_proc, spid, &args, &len) == 0
+		  && args && strncmp (args, "/hurd/startup", 13) == 0)
+		proc_pid2task (child_proc, spid, &startup_task);
+	      if (args)
+		vm_deallocate (mach_task_self (), (vm_address_t) args, len);
+	    }
+	  if (startup_task != MACH_PORT_NULL)
+	    {
+	      mach_port_mod_refs (mach_task_self (), mach_task_self (),
+				  MACH_PORT_RIGHT_SEND, 1);
+	      mach_port_mod_refs (mach_task_self (), startup_task,
+				  MACH_PORT_RIGHT_SEND, 1);
+	      err = mach_notify_new_task (kproc, mach_task_self (),
+					  startup_task);
+	      if (err)
+	fprintf (stderr, "overlayfs: namespace: self-notify err=%d\n",
+		 err);
+	      mach_port_deallocate (mach_task_self (), startup_task);
+	    }
+	  else
+	    fprintf (stderr, "overlayfs: namespace: startup task not found\n");
+	  /* kproc is a send right obtained from task2proc (not a
+	     receive right like boot's notification port), so it must
+	     travel as COPY_SEND, not MAKE_SEND. */
+	  err = proc_make_task_namespace (myproc, kproc,
+					  MACH_MSG_TYPE_COPY_SEND);
+	  if (err)
+	    fprintf (stderr, "overlayfs: namespace: make err=%d (%s)\n",
+		     err, strerror (err));
+	  mach_port_deallocate (mach_task_self (), kproc);
+	  if (MACH_PORT_VALID (ktask))
+	    mach_port_deallocate (mach_task_self (), ktask);
+	  return NULL;
+	}
+      {
+	struct timespec ts = { 0, 500 * 1000 * 1000 };
+	nanosleep (&ts, NULL);
+      }
+    }
+  fprintf (stderr, "overlayfs: namespace: kernel pid not found\n");
+  return NULL;
+}
+
 struct child_reauth_args
 {
   auth_t child_auth;		/* child auth server handle */
   mach_port_t rend_port;	/* rendezvous port (COPY_SEND ref) */
   mach_port_t newright;		/* new protid send right (COPY_SEND ref) */
+  /* The ids the child auth returned, for the calling thread to adopt
+     when the client authenticated on the child auth only (see
+     netfs_S_io_reauthenticate).  Guarded by lock; done broadcast. */
+  pthread_mutex_t lock;
+  pthread_cond_t done_cond;
+  bool done;
+  int refs;			/* thread + caller each drop theirs */
+  uid_t *uids, *gids;
+  mach_msg_type_number_t nuids, ngids;
 };
 
 /* Complete the rendezvous against the child auth.  Blocks until a
    client authenticates on the child auth (or the rendezvous dies).
    The ids returned are the child's view of the user (its own root
    handle); they are discarded -- the protid's iouser comes from the
-   top-side completion, which is authoritative for this translator. */
+   top-side completion, which is authoritative for this translator.
+   (Superseded: child-auth clients complete ONLY here, so the ids are
+   kept for the caller to adopt -- see the adoption in
+   netfs_S_io_reauthenticate.) */
 static void *
 child_reauth_thread (void *arg)
 {
@@ -81,6 +228,35 @@ child_reauth_thread (void *arg)
 				    &egids, &negids, &agids, &nagids);
   while (err == EINTR);
 
+  /* Keep the ids for adoption (see the header): merge effective and
+     auxiliary exactly as iohelp_reauth does.  Copies, because the
+     caller may outlive this thread's stack buffers below. */
+  pthread_mutex_lock (&a->lock);
+  if (!err)
+    {
+      a->nuids = neuids + nauids;
+      a->ngids = negids + nagids;
+      a->uids = malloc ((a->nuids ?: 1) * sizeof (uid_t));
+      a->gids = malloc ((a->ngids ?: 1) * sizeof (uid_t));
+      if (a->uids)
+	{
+	  memcpy (a->uids, euids, neuids * sizeof (uid_t));
+	  memcpy (a->uids + neuids, auids, nauids * sizeof (uid_t));
+	}
+      else
+	a->nuids = 0;
+      if (a->gids)
+	{
+	  memcpy (a->gids, egids, negids * sizeof (uid_t));
+	  memcpy (a->gids + negids, agids, nagids * sizeof (uid_t));
+	}
+      else
+	a->ngids = 0;
+    }
+  a->done = true;
+  pthread_cond_broadcast (&a->done_cond);
+  pthread_mutex_unlock (&a->lock);
+
   if (euids) vm_deallocate (mach_task_self (), (vm_address_t) euids,
 			    neuids * sizeof (uid_t));
   if (auids) vm_deallocate (mach_task_self (), (vm_address_t) auids,
@@ -91,7 +267,20 @@ child_reauth_thread (void *arg)
 			    nagids * sizeof (uid_t));
   mach_port_deallocate (mach_task_self (), a->rend_port);
   mach_port_deallocate (mach_task_self (), a->newright);
-  free (a);
+  /* Drop the thread's ref; the caller drops its own when done
+     adopting (see netfs_S_io_reauthenticate). */
+  pthread_mutex_lock (&a->lock);
+  if (--a->refs == 0)
+    {
+      pthread_mutex_unlock (&a->lock);
+      free (a->uids);
+      free (a->gids);
+      pthread_mutex_destroy (&a->lock);
+      pthread_cond_destroy (&a->done_cond);
+      free (a);
+    }
+  else
+    pthread_mutex_unlock (&a->lock);
   return NULL;
 }
 
@@ -132,12 +321,17 @@ netfs_S_io_reauthenticate (struct protid *user, mach_port_t rend_port)
      dies); it owns its own COPY_SEND refs.  Spawned BEFORE the
      top-side completion below so both rendezvous registrations race
      the client's auth_user_authenticate wherever it lands. */
+  struct child_reauth_args *a = NULL;
   if (child_auth_handle != MACH_PORT_NULL)
     {
-      struct child_reauth_args *a = malloc (sizeof *a);
+      a = malloc (sizeof *a);
       if (a)
 	{
 	  pthread_t th;
+	  memset (a, 0, sizeof *a);
+	  pthread_mutex_init (&a->lock, NULL);
+	  pthread_cond_init (&a->done_cond, NULL);
+	  a->refs = 2;		/* relay thread + this caller */
 	  a->child_auth = child_auth_handle;
 	  /* The thread owns its own references: rend_port arrives as a
 	     MOVE_SEND-style message right that the top-side completion
@@ -157,7 +351,10 @@ netfs_S_io_reauthenticate (struct protid *user, mach_port_t rend_port)
 	    {
 	      mach_port_deallocate (mach_task_self (), rend_port);
 	      mach_port_deallocate (mach_task_self (), newright);
+	      pthread_mutex_destroy (&a->lock);
+	      pthread_cond_destroy (&a->done_cond);
 	      free (a);
+	      a = NULL;
 	      /* Fall through to top-only: a client on the child auth
 		 will time out as before, never worse. */
 	    }
@@ -166,6 +363,60 @@ netfs_S_io_reauthenticate (struct protid *user, mach_port_t rend_port)
 
   err = iohelp_reauth (&newpi->user, netfs_auth_server_port, rend_port,
 		       newright, 1);
+
+  /* If the client authenticated on the CHILD auth only, the top-side
+     completion above timed the rendezvous out and permit_failure left
+     an empty iouser.  Adopt the child side's ids instead (short grace
+     wait: the relay thread returns at the same rendezvous the top
+     side just lost). */
+  if (a && newpi->user && newpi->user->uids->num == 0
+      && newpi->user->gids->num == 0)
+    {
+      struct timespec ts;
+
+      clock_gettime (CLOCK_REALTIME, &ts);
+      ts.tv_sec += 2;
+      pthread_mutex_lock (&a->lock);
+      while (!a->done)
+	if (pthread_cond_timedwait (&a->done_cond, &a->lock, &ts) != 0)
+	  break;
+      if (a->nuids || a->ngids)
+	{
+	  idvec_clear (newpi->user->uids);
+	  idvec_clear (newpi->user->gids);
+	  idvec_set_ids (newpi->user->uids, a->uids, a->nuids);
+	  idvec_set_ids (newpi->user->gids, a->gids, a->ngids);
+	}
+      free (a->uids);
+      free (a->gids);
+      a->uids = a->gids = NULL;
+      if (--a->refs == 0)
+	{
+	  pthread_mutex_unlock (&a->lock);
+	  pthread_mutex_destroy (&a->lock);
+	  pthread_cond_destroy (&a->done_cond);
+	  free (a);
+	  a = NULL;
+	}
+      else
+	pthread_mutex_unlock (&a->lock);
+    }
+  else if (a)
+    {
+      pthread_mutex_lock (&a->lock);
+      if (--a->refs == 0)
+	{
+	  pthread_mutex_unlock (&a->lock);
+	  free (a->uids);
+	  free (a->gids);
+	  pthread_mutex_destroy (&a->lock);
+	  pthread_cond_destroy (&a->done_cond);
+	  free (a);
+	  a = NULL;
+	}
+      else
+	pthread_mutex_unlock (&a->lock);
+    }
 
   pthread_mutex_lock (&user->po->np->lock);
   /* rend_port: consumed by iohelp_reauth's auth_server_authenticate
@@ -185,11 +436,12 @@ netfs_S_io_reauthenticate (struct protid *user, mach_port_t rend_port)
 /* fsys_init override (libnetfs's is weak): called by the child's
    /hurd/startup (via the bootstrap fs's fsys_init chain -- see the
    subhurd plan's cross-auth fix design) with the child's proc and
-   auth handles.  Only the auth handle is kept: it is the rendezvous
-   target for the relay above.  Each call REPLACES the handle (a
-   subhurd reboot re-registers); the old handle's refs are dropped.
-   The proc handle is deliberately not stored: the overlay never
-   calls proc. */
+   auth handles.  The auth handle is the relay's rendezvous target
+   above; the proc handle is kept for autostart.c (translators
+   autostarted through this overlay must be children of the child's
+   proc server, or they inherit the top level's privileged ports).
+   Each call REPLACES both handles (a subhurd reboot re-registers);
+   the old handles' refs are dropped. */
 kern_return_t
 netfs_S_fsys_init (struct netfs_control *cntl,
 		   mach_port_t reply,
@@ -197,12 +449,23 @@ netfs_S_fsys_init (struct netfs_control *cntl,
 		   mach_port_t proc, auth_t auth)
 {
   (void) cntl;
-  (void) proc;
   if (child_auth_handle != MACH_PORT_NULL)
     mach_port_deallocate (mach_task_self (), child_auth_handle);
+  if (child_proc_handle != MACH_PORT_NULL)
+    mach_port_deallocate (mach_task_self (), child_proc_handle);
+  child_proc_handle = proc;
   /* Reply first (startup is single-threaded and blocks on this):
-     the handler itself is just the store below. */
+     the handler itself is just the store below.  Namespace
+     registration runs on a detached thread for the same reason:
+     proc_make_task_namespace blocks on the top proc server, which
+     must not delay startup's fsys_init reply. */
   fsys_init_reply (reply, reply_type, 0);
   child_auth_handle = auth;
+  if (proc != MACH_PORT_NULL)
+    {
+      pthread_t th;
+      if (pthread_create (&th, NULL, register_namespace_thread, NULL) == 0)
+	pthread_detach (th);
+    }
   return MIG_NO_REPLY;
 }

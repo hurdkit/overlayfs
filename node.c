@@ -213,9 +213,19 @@ node_set_stat (struct node *np, const struct ovl_stat *st)
 
   /* What libnetfs acts on by itself: it follows a symlink, starts the
      passive translator the layer recorded, and short-circuits fifos
-     and devices the way libdiskfs does.  A socket stays a plain node.  */
+     and devices the way libdiskfs does.  A socket stays a plain node.
+     A recorded translator wins over the device type: a MAKEDEV
+     devnode (/dev/eth*) is a chrdev inode carrying a /hurd/devnode
+     record, and short-circuiting it to /hurd/chrdev 0:0 loses the
+     device name the master needs.  libnetfs picks the record
+     callback whenever S_IPTRANS is set, so keep both bits there;
+     the type bit alone means a short-circuited device with no
+     record. */
   mode_t type = st->mode & S_IFMT;
   np->nn_translated = st->passive_trans ? S_IPTRANS : 0;
+  if ((type == S_IFLNK || type == S_IFIFO || type == S_IFCHR
+       || type == S_IFBLK) && !st->passive_trans)
+    np->nn_translated |= type;
   /* A socket whose record is /hurd/ifsock gets no translator of the
      overlay's own: that one would hand out an address nobody is bound
      to.  The address is the layer's (netfs_S_ifsock_getsockaddr).  */
@@ -234,9 +244,6 @@ node_set_stat (struct node *np, const struct ovl_stat *st)
       if (np->nn->ifsock_record == 1)
 	np->nn_translated = 0;
     }
-  if (type == S_IFLNK || type == S_IFIFO || type == S_IFCHR
-      || type == S_IFBLK)
-    np->nn_translated |= type;
 }
 
 static atomic_uint_fast64_t change_seq = 1;
@@ -629,6 +636,76 @@ netfs_try_dropping_softrefs (struct node *np)
   /* Not the last reference: the caller in libnetfs holds one.  */
   if (dropped)
     netfs_nrele_light (np);
+}
+
+/* Dead-name sweep for a translated node: clear the dead active port
+   so the next lookup restarts the translator from its passive record
+   (the pruned case in netfs_try_dropping_softrefs above covers the
+   path where this sweep never runs -- libnetfs removes only the
+   translator-list entry, never transbox->active), and unindex the
+   node when nothing references it, so the name resolves to a fresh
+   node.  Called unlocked; takes the node lock itself.  The node is
+   found through the index by identity; an unindexed node (KEY_NONE)
+   needs no sweep because no lookup can reach it. */
+void
+node_translator_died (struct node *np)
+{
+  bool unindexed = false;
+
+  node_lock (np);
+  if (np->transbox.active != MACH_PORT_NULL)
+    fshelp_set_active (&np->transbox, MACH_PORT_NULL, 0);
+  pthread_mutex_lock (&cache_lock);
+  if (np->nn->key != KEY_NONE)
+    {
+      struct references refs;
+      refcounts_references (&np->refcounts, &refs);
+      if (refs.hard == 0)
+        {
+          index_remove (np);
+          unindexed = true;
+        }
+    }
+  pthread_mutex_unlock (&cache_lock);
+  node_unlock (np);
+  if (unindexed)
+    netfs_nrele_light (np);
+}
+
+/* Find the indexed node whose transbox active port is ACTIVE and sweep
+   it (node_translator_died).  The index walk holds cache_lock only to
+   collect candidates; nodes are swept after releasing it, because
+   node_translator_died takes cache_lock itself.  A node is referenced
+   under cache_lock so it cannot vanish mid-walk. */
+void
+node_translator_died_by_active (mach_port_t active)
+{
+  struct node *victims[8];
+  unsigned nvictims = 0;
+
+  pthread_mutex_lock (&cache_lock);
+  for (size_t i = 0; i < nbuckets; i++)
+    for (struct node *np = buckets[i]; np; np = np->nn->hash_next)
+      {
+        /* transbox is in struct node, not netnode; active is read
+           unlocked here only as a filter -- node_translator_died
+           rechecks under the node lock before clearing. */
+        if (np->transbox.active == active)
+          {
+            if (nvictims < sizeof victims / sizeof victims[0])
+              {
+                netfs_nref (np);
+                victims[nvictims++] = np;
+              }
+          }
+      }
+  pthread_mutex_unlock (&cache_lock);
+
+  for (unsigned i = 0; i < nvictims; i++)
+    {
+      node_translator_died (victims[i]);
+      node_rele (victims[i]);
+    }
 }
 
 /* Dropping a node drops its parent, which may drop the grandparent.

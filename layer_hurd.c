@@ -445,11 +445,37 @@ layer_probe (const struct layer_obj *dir, const char *name,
       return;
     }
 
-  if (S_ISCHR (out->st.mode) && out->st.rdev == 0)
+  /* A whiteout stats as chrdev 0:0, but so does every translated
+     device node (MAKEDEV installs /hurd/devnode records on chrdev
+     inodes, which also stat as chrdev 0:0).  Distinguish by the
+     record itself: a whiteout is exactly "/hurd/chrdev 0 0"
+     (txn_exec.c's whiteout_record, the same inode shared by every
+     whiteout), while a devnode carries /hurd/devnode.  Note the
+     whiteout inode does NOT carry S_IPTRANS: ext2fs encodes the
+     chrdev shortcut in the mode alone (passive=0 in the probe),
+     and file_get_translator synthesizes the record from
+     major/minor.  A devnode inode carries both S_IFCHR and a real
+     passive record, so passive_trans alone cannot separate them;
+     the exact record can.  Only the upper layer can hold whiteouts
+     we made; a lower chrdev 0:0 with any other record is a real
+     device. */
+  if (S_ISCHR (out->st.mode) && out->st.rdev == 0
+      && dir->layer == OVL_UPPER)
     {
-      port_drop (port);
-      out->kind = PR_WHITEOUT;
-      return;
+      static const char whiteout_rec[] = OVL_REC_CHRDEV "\0" "0\0" "0";
+      char *argz = NULL;
+      size_t len = 0;
+      struct layer_obj probe_obj = { .handle = port, .layer = dir->layer };
+      bool is_whiteout = layer_get_translator (&probe_obj, &argz, &len) == 0
+        && len == sizeof whiteout_rec
+        && memcmp (argz, whiteout_rec, len) == 0;
+      free (argz);
+      if (is_whiteout)
+        {
+          port_drop (port);
+          out->kind = PR_WHITEOUT;
+          return;
+        }
     }
 
   out->kind = S_ISDIR (out->st.mode) ? PR_DIR : PR_NONDIR;
@@ -865,8 +891,11 @@ layer_mkfile (struct upper_obj *dir, uint32_t mode, struct upper_obj *out)
   if (err)
     return err;
   OVL_COUNT (rpc_other);
-  err = layer_err (dir_mkfile (dir->o.handle, O_NOTRANS, mode & 07777,
-			       &port));
+  /* dir_mkfile stores the mode verbatim; callers here pass permission
+     bits only, so supply S_IFREG (a missing type made every file the
+     overlay created stat as chrdev 0:0). */
+  err = layer_err (dir_mkfile (dir->o.handle, O_NOTRANS,
+			       S_IFREG | (mode & 07777), &port));
   if (!err && !MACH_PORT_VALID (port))
     err = EIO;
   if (err)

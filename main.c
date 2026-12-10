@@ -329,10 +329,29 @@ boolean_t netfs_ifsock_server (mach_msg_header_t *, mach_msg_header_t *);
 int
 netfs_demuxer (mach_msg_header_t *inp, mach_msg_header_t *outp)
 {
+  int oldstate, handled;
+
+  /* Cancellation must not kill a handler mid-RPC: libports cancels
+     the serving thread when a client's interrupt_operation raises
+     the port's cancel_threshold past this request's seqno (fresh
+     clients start at seqno 0, so any earlier interrupt on a shared
+     port -- the root protid every child process inherits -- cancels
+     their first request), or on dead-name notification.  A thread
+     cancelled inside a handler never sends its reply, and the
+     client blocks in mach_msg forever while every server thread
+     sits idle (observed: rc helpers wedging at their first overlay
+     RPC, one per boot per helper).  Disabling cancellation for the
+     dispatch defers delivery to the next cancellation point after
+     the reply is queued, where dying is harmless.  This is the
+     same protection fetch-root.c applies around translator
+     autostart, generalized to every request. */
+  pthread_setcancelstate (PTHREAD_CANCEL_DISABLE, &oldstate);
   open_grant_truncate (NULL);
-  return netfs_io_server (inp, outp) || netfs_fs_server (inp, outp)
+  handled = netfs_io_server (inp, outp) || netfs_fs_server (inp, outp)
     || ports_notify_server (inp, outp) || netfs_fsys_server (inp, outp)
     || ports_interrupt_server (inp, outp) || netfs_ifsock_server (inp, outp);
+  pthread_setcancelstate (oldstate, NULL);
+  return handled;
 }
 
 int

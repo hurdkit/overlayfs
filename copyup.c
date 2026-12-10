@@ -79,6 +79,21 @@ type_record (const struct layer_obj *lower, const struct ovl_stat *st,
       }
     case S_IFCHR:
     case S_IFBLK:
+      /* A shortcut device (ext2fs chrdev/blkdev inode) stats rdev==0:
+	 the device numbers live only in the synthesized translator
+	 record.  Synthesizing from st_rdev here would mint a 0:0
+	 device -- indistinguishable from a whiteout.  Fetch the
+	 layer's real record instead; fall back to rdev synthesis only
+	 for a genuine device node with no record. */
+      err:;
+      {
+	error_t gerr = layer_get_translator (lower, argz, len);
+	if (!gerr && *len > 0)
+	  return 0;
+	free (*argz);
+	*argz = NULL;
+	*len = 0;
+      }
       n = snprintf (buf, sizeof buf, "%s%c%u%c%u",
 		    S_ISCHR (st->mode) ? OVL_REC_CHRDEV : OVL_REC_BLKDEV, 0,
 		    major (st->rdev), 0, minor (st->rdev)) + 1;

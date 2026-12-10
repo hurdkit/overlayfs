@@ -328,6 +328,14 @@ void node_detach (struct mut *m, struct node *np);
 /* A detached F_UPPER node made by node_new_upper got its first name.  */
 void node_attach (struct mut *m, struct node *np);
 
+/* NP's active translator died: clear transbox->active so the next
+   lookup restarts from the passive record, and unindex NP if nothing
+   references it.  Called unlocked from the dead-name sweep. */
+void node_translator_died (struct node *np);
+
+/* Sweep every indexed node whose transbox active port is ACTIVE. */
+void node_translator_died_by_active (mach_port_t active);
+
 /* A D_UPPER directory moved.  Takes a reference on NEWPARENT; the old
    parent's is given back by mut_exit.  */
 error_t node_reparent (struct mut *m, struct node *np,
