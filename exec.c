@@ -82,7 +82,12 @@ file_t _netfs_exec;
    underneath us, and without invalidation every later exec would
    wedge on the dead port until this translator restarts.  The
    child handle needs no such logic: reauth.c replaces it on
-   re-registration and the old child's exec fails cleanly. */
+   re-registration and the old child's exec fails cleanly.
+   Races here are benign by construction: concurrent first-time
+   resolvers may both assign (one send right leaked, same server);
+   invalidation may deallocate the cached name while another
+   thread forwards on its own message copy of the right (the RPC
+   holds its own reference).  Worst case is a redundant re-lookup. */
 static file_t
 top_exec_cached (void)
 {

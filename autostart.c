@@ -395,7 +395,52 @@ fshelp_start_translator_long (fshelp_open_fn_t underlying_open_fn,
 	    mach_port_mod_refs (mach_task_self (),
 				ports[INIT_PORT_CWDIR],
 				MACH_PORT_RIGHT_SEND, 1);
+	    /* Mirror the replaced auth handle's ids into the swap
+	       protid (libnetfs getroot builds its iouser from the
+	       caller's presented ids).  A {0} simple iouser would
+	       make the swapped CRDIR look like root to any holder
+	       that uses it without reauthenticating first.
+	       Best-effort: any failure keeps the {0} fallback. */
 	    error_t rerr = iohelp_create_simple_iouser (&rootuser, 0, 0);
+	    if (!rerr && saved_auth != MACH_PORT_NULL)
+	      {
+		uid_t *eu = NULL, *au = NULL, *eg = NULL, *ag = NULL;
+		mach_msg_type_number_t neu = 0, nau = 0, neg = 0, nag = 0;
+		if (!auth_getids (saved_auth, &eu, &neu, &au, &nau,
+				  &eg, &neg, &ag, &nag)
+		    && (neu + nau) > 0)
+		  {
+		    /* Effective+auxiliary arrive split; merge into
+		       contiguous arrays for the complex iouser. */
+		    uid_t *allu = malloc ((neu + nau) * sizeof (uid_t));
+		    gid_t *allg = malloc (((neg + nag) ?: 1) * sizeof (gid_t));
+		    struct iouser *realuser = NULL;
+		    if (allu && allg)
+		      {
+			memcpy (allu, eu, neu * sizeof (uid_t));
+			memcpy (allu + neu, au, nau * sizeof (uid_t));
+			memcpy (allg, eg, neg * sizeof (gid_t));
+			memcpy (allg + neg, ag, nag * sizeof (gid_t));
+			if (!iohelp_create_complex_iouser (&realuser,
+							   allu, neu + nau,
+							   allg, neg + nag))
+			  {
+			    iohelp_free_iouser (rootuser);
+			    rootuser = realuser;
+			  }
+		      }
+		    free (allu);
+		    free (allg);
+		  }
+		if (eu) vm_deallocate (mach_task_self (), (vm_address_t) eu,
+					neu * sizeof (uid_t));
+		if (au) vm_deallocate (mach_task_self (), (vm_address_t) au,
+					nau * sizeof (uid_t));
+		if (eg) vm_deallocate (mach_task_self (), (vm_address_t) eg,
+					neg * sizeof (uid_t));
+		if (ag) vm_deallocate (mach_task_self (), (vm_address_t) ag,
+					nag * sizeof (uid_t));
+	      }
 	    if (!rerr)
 	      {
 		pthread_mutex_lock (&netfs_root_node->lock);
