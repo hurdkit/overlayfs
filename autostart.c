@@ -43,8 +43,11 @@
    auth handle is deallocated here. */
 
 #include "reauth.h"
+#include "node.h"
 
 #include <hurd.h>
+#include <hurd/iohelp.h>
+#include <hurd/netfs.h>
 #include <mach/notify.h>
 #include <mach.h>
 #include <errno.h>
@@ -326,6 +329,90 @@ fshelp_start_translator_long (fshelp_open_fn_t underlying_open_fn,
 				MACH_PORT_RIGHT_SEND, 1);
 	    ports[INIT_PORT_PROC] = child_proc;
 	    substituted_proc = 1;
+	  }
+	/* CRDIR/stderr must be relay-covered too, for translators
+	   that fetch further translators at lookup time.  Their
+	   fetch_root (libfshelp) reauthenticates CRDIR and fd 2
+	   against a newauth derived from INIT_PORT_AUTH; with the
+	   child's auth substituted, those rendezvous must
+	   complete on the CHILD auth server, so the CRDIR protid
+	   must be served by THIS translator (reauth.c's relay
+	   completes it on either auth) and fd 2 must be the
+	   child's /dev/null protid (its server completes on the
+	   child auth).  The inherited ports are top-level
+	   protids whose servers complete rendezvous on the TOP
+	   auth only, wedging the nested fetch in
+	   auth_user_authenticate forever (observed: procfs
+	   fetching /hurd/magic for /proc/self, session child
+	   parked in dir_lookup behind it).  Scoped to procfs for
+	   now: it is the only autostarted translator that fetches
+	   at lookup time (magic nodes), and swapping CRDIR for
+	   the socket servers broke their startup lookups through
+	   it.  Best-effort: on any failure the inherited ports
+	   stay (degraded, not fatal). */
+	if (ports_len > INIT_PORT_CRDIR && netfs_root_node
+	    && name && strcmp (name, "/hurd/procfs") == 0)
+	  {
+	    struct iouser *rootuser = NULL;
+	    struct peropen *rootpo = NULL;
+	    struct protid *rootpi = NULL;
+	    struct peropen rootctx =
+	      { .root_parent = ports[INIT_PORT_CWDIR] };
+	    error_t rerr = iohelp_create_simple_iouser (&rootuser, 0, 0);
+	    if (!rerr)
+	      {
+		pthread_mutex_lock (&netfs_root_node->lock);
+		rootpo = netfs_make_peropen (netfs_root_node, O_READ,
+					     &rootctx);
+		if (!rootpo)
+		  rerr = errno;
+		if (!rerr)
+		  {
+		    rootpi = netfs_make_protid (rootpo, rootuser);
+		    if (!rootpi)
+		      rerr = errno;
+		    else
+		      rootuser = NULL; /* protid owns it now */
+		  }
+		pthread_mutex_unlock (&netfs_root_node->lock);
+		if (!rerr)
+		  {
+		    mach_port_t oldcrdir = ports[INIT_PORT_CRDIR];
+		    mach_port_t rootright = ports_get_send_right (rootpi);
+		    ports[INIT_PORT_CRDIR] = rootright;
+		    if (oldcrdir != MACH_PORT_NULL)
+		      mach_port_deallocate (mach_task_self (), oldcrdir);
+		    if (fds_len > STDERR_FILENO)
+		      {
+			mach_port_mod_refs (mach_task_self (), rootright,
+					    MACH_PORT_RIGHT_SEND, 1);
+			file_t nullport = MACH_PORT_NULL;
+			retry_type nretry = FS_RETRY_NORMAL;
+			string_t nname = "";
+			error_t nerr = dir_lookup (rootright, "dev/null",
+						   O_WRONLY, 0, &nretry,
+						   nname, &nullport);
+			mach_port_deallocate (mach_task_self (), rootright);
+			if (!nerr && nullport != MACH_PORT_NULL
+			    && nretry == FS_RETRY_NORMAL && nname[0] == '\0')
+			  {
+			    mach_port_t oldfd = fds[STDERR_FILENO];
+			    fds[STDERR_FILENO] = nullport;
+			    if (oldfd != MACH_PORT_NULL)
+			      mach_port_deallocate (mach_task_self (),
+						    oldfd);
+			  }
+			else if (nullport != MACH_PORT_NULL)
+			  mach_port_deallocate (mach_task_self (), nullport);
+		      }
+		    ports_port_deref (rootpi);
+		    rootpi = NULL;
+		  }
+		if (rootuser)
+		  iohelp_free_iouser (rootuser);
+		if (rerr && rootpo)
+		  netfs_release_peropen (rootpo);
+	      }
 	  }
       }
   }
