@@ -83,27 +83,49 @@ file_t _netfs_exec;
    wedge on the dead port until this translator restarts.  The
    child handle needs no such logic: reauth.c replaces it on
    re-registration and the old child's exec fails cleanly.
-   Races here are benign by construction: concurrent first-time
-   resolvers may both assign (one send right leaked, same server);
-   invalidation may deallocate the cached name while another
-   thread forwards on its own message copy of the right (the RPC
-   holds its own reference).  Worst case is a redundant re-lookup. */
+
+   Synchronised with a dedicated mutex (not _netfs_exec's own
+   cell): readers take a +1 reference under the lock and hand it
+   back to the caller, who drops it after the forward.  The bare
+   name is never used unlocked, so a concurrent invalidation
+   cannot deallocate (and Mach cannot reuse) a name another
+   thread is about to send on, and concurrent first resolvers
+   cannot leak the overwritten right.  The lock is uncontended
+   in practice (one brief hold per exec). */
+static pthread_mutex_t top_exec_lock = PTHREAD_MUTEX_INITIALIZER;
+
 static file_t
 top_exec_cached (void)
 {
+  file_t srv;
+  pthread_mutex_lock (&top_exec_lock);
   if (_netfs_exec == MACH_PORT_NULL)
     _netfs_exec = file_name_lookup (_SERVERS_EXEC, 0, 0);
-  return _netfs_exec;
+  srv = _netfs_exec;
+  if (srv != MACH_PORT_NULL)
+    mach_port_mod_refs (mach_task_self (), srv,
+			MACH_PORT_RIGHT_SEND, 1);
+  pthread_mutex_unlock (&top_exec_lock);
+  return srv;
+}
+
+static void
+top_exec_release (file_t srv)
+{
+  if (srv != MACH_PORT_NULL)
+    mach_port_deallocate (mach_task_self (), srv);
 }
 
 static void
 top_exec_invalidate (file_t stale)
 {
+  pthread_mutex_lock (&top_exec_lock);
   if (_netfs_exec == stale)
     {
       mach_port_deallocate (mach_task_self (), _netfs_exec);
       _netfs_exec = MACH_PORT_NULL;
     }
+  pthread_mutex_unlock (&top_exec_lock);
 }
 
 kern_return_t
@@ -140,6 +162,7 @@ netfs_S_file_exec_paths (struct protid *cred,
   auth_t exec_auth;
   /* Exec server chosen above for the forward at the end. */
   file_t execsrv;
+  int borrowed_auth = 0;	/* exec_auth is a borrowed child ref */
 
   if (!cred)
     return EOPNOTSUPP;
@@ -152,9 +175,14 @@ netfs_S_file_exec_paths (struct protid *cred,
      threads on the child's file protid (auth mismatch in the
      loading path), so the child port is preferred whenever a
      child auth handle is registered. */
-  execsrv = reauth_child_exec ();
+  file_t child_exec = reauth_child_exec ();
+  int from_top_cache = 0;
+  execsrv = child_exec;
   if (execsrv == MACH_PORT_NULL)
-    execsrv = top_exec_cached ();
+    {
+      execsrv = top_exec_cached ();
+      from_top_cache = execsrv != MACH_PORT_NULL;
+    }
   if (execsrv == MACH_PORT_NULL)
     return EOPNOTSUPP;
 
@@ -199,12 +227,16 @@ netfs_S_file_exec_paths (struct protid *cred,
       exec_auth = reauth_child_auth ();
       if (exec_auth == MACH_PORT_NULL)
 	exec_auth = netfs_auth_server_port;
+      else
+	borrowed_auth = 1;	/* drop after fshelp_exec_reauth */
 
       err =
 	fshelp_exec_reauth (suid, uid, sgid, gid,
 			    exec_auth, get_file_ids,
 			    (mach_port_t *) portarray, portarraylen,
 			    (mach_port_t *) fds, fdslen, &secure);
+      if (borrowed_auth)
+	mach_port_deallocate (mach_task_self (), exec_auth);
       if (secure)
 	flags |= EXEC_SECURE | EXEC_NEWTASK;
     }
@@ -276,10 +308,16 @@ netfs_S_file_exec_paths (struct protid *cred,
 
   /* A dead TOP exec server must not poison the cache forever (see
      top_exec_invalidate).  Child-handle failures are not cached
-     here: reauth.c owns that handle's lifecycle. */
+     here: reauth.c owns that handle's lifecycle.  top_exec_cached
+     handed us a +1 reference; drop it after the invalidation
+     check (which compares names under the cache lock). */
   if ((err == MACH_SEND_INVALID_DEST || err == MIG_SERVER_DIED)
-      && execsrv == _netfs_exec)
+      && from_top_cache)
     top_exec_invalidate (execsrv);
+  if (from_top_cache)
+    top_exec_release (execsrv);
+  else if (child_exec != MACH_PORT_NULL)
+    mach_port_deallocate (mach_task_self (), child_exec);
 
   mach_port_deallocate (mach_task_self (), right);
   mach_port_deallocate (mach_task_self (), cred_right);

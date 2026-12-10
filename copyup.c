@@ -170,12 +170,14 @@ copyup_one_dir (struct mut *m, struct node *d)
   if (!err)
     {
       attrs_of (&lst, argz, argz_len, &attrs);
-      plan_copyup (true, false, false, &plan);
+      err = plan_copyup (true, false, false, &plan);
       args.src_dir = node_upper (held[1]);
       args.src_name = d->nn->name;
       args.attrs = &attrs;
       args.restore = &restore;
-      err = txn_run (m, &ovl_env, &plan, 0, plan.nsteps, &args, &committed);
+      if (!err)
+	err = txn_run (m, &ovl_env, &plan, 0, plan.nsteps, &args,
+		       &committed);
     }
   if (committed)
     {
@@ -287,13 +289,14 @@ copyup_file (struct node *np, enum copyup_data data)
 	 lower file's.  The client's own time update may never come.  */
       if (data == COPYUP_NO_DATA && S_ISREG (lst.mode))
 	attrs.set_times = false;
-      plan_copyup (false, data == COPYUP_DATA && S_ISREG (lst.mode), false,
-		   &plan);
+      err = plan_copyup (false, data == COPYUP_DATA && S_ISREG (lst.mode),
+			 false, &plan);
       args.copy_from = &lower;
       args.copy_size = lst.size;
       args.attrs = &attrs;
-      err = txn_run (NULL, &ovl_env, &plan, 0, plan.commit, &args,
-		     &committed);
+      if (!err)
+	err = txn_run (NULL, &ovl_env, &plan, 0, plan.commit, &args,
+		       &committed);
     }
   if (!err)
     {

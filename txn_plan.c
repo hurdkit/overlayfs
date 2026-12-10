@@ -47,11 +47,24 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Overflow now latches p->overflow instead of abort()ing the
+   translator: planners check it (plan_mkdir et al. return
+   ENOSPC) and the caller never runs a truncated plan.  add()
+   still returns a scratch step past the end so planner code
+   that fills fields unconditionally stays safe; the latched
+   flag is what keeps the partial plan from executing. */
 static struct step *
 add (struct plan *p, enum step_op op, enum step_view after)
 {
-  if (p->nsteps == PLAN_MAX_STEPS)
-    abort ();
+  if (p->nsteps >= PLAN_MAX_STEPS)
+    {
+      p->overflow = 1;
+      memset (&p->steps[PLAN_MAX_STEPS - 1], 0,
+	      sizeof p->steps[0]);
+      p->steps[PLAN_MAX_STEPS - 1].op = op;
+      p->steps[PLAN_MAX_STEPS - 1].after = after;
+      return &p->steps[PLAN_MAX_STEPS - 1];
+    }
   struct step *s = &p->steps[p->nsteps++];
   memset (s, 0, sizeof *s);
   s->op = op;
@@ -63,6 +76,13 @@ static void
 add_commit (struct plan *p)
 {
   p->commit = p->nsteps - 1;
+}
+
+/* 0 if the plan fit, ENOSPC if it overflowed (see add). */
+static error_t
+plan_check (struct plan *p)
+{
+  return p->overflow ? ENOSPC : 0;
 }
 
 static void
@@ -120,6 +140,7 @@ plan_init (struct plan *p)
   p->nsteps = 0;
   p->commit = 0;
   p->irreversible = PLAN_MAX_STEPS;
+  p->overflow = 0;
 }
 
 error_t
@@ -139,7 +160,7 @@ plan_unlink (const struct slot *s, struct plan *p)
     add_link (p, R_SRC_DIR, N_SRC, R_WHITEOUT,
 	      s->upper == US_NONDIR ? LINK_REPLACE : LINK_EXCL, SV_NEW);
   add_commit (p);
-  return 0;
+  return plan_check (p);
 }
 
 error_t
@@ -187,7 +208,7 @@ plan_rmdir (const struct slot *s, struct plan *p)
       add (p, ST_GUARD_CLEAR, SV_NEW);
       add_dir_name (p, ST_PURGE_WORK, R_STAGING, N_TMP1, SV_NEW);
     }
-  return 0;
+  return plan_check (p);
 }
 
 error_t
@@ -212,7 +233,7 @@ plan_create (const struct slot *s, bool have_object, bool replace,
   add_link (p, R_SRC_DIR, N_SRC, obj,
 	    s->upper == US_ABSENT ? LINK_EXCL : LINK_REPLACE, SV_NEW);
   add_commit (p);
-  return 0;
+  return plan_check (p);
 }
 
 error_t
@@ -245,10 +266,10 @@ plan_mkdir (const struct slot *s, struct plan *p)
   add_dir_name (p, ST_SYNC, R_STAGING, N_NONE, SV_NEW);
   add_dir_name (p, ST_SYNC, R_SRC_DIR, N_NONE, SV_NEW);
   add (p, ST_GUARD_CLEAR, SV_NEW);
-  return 0;
+  return plan_check (p);
 }
 
-void
+error_t
 plan_copyup (bool is_dir, bool with_data, bool detached, struct plan *p)
 {
   plan_init (p);
@@ -272,7 +293,7 @@ plan_copyup (bool is_dir, bool with_data, bool detached, struct plan *p)
       if (detached)
 	{
 	  p->commit = p->nsteps;
-	  return;
+	  return plan_check (p);
 	}
       add_link (p, R_SRC_DIR, N_SRC, R_TMP0, LINK_EXCL, SV_NEW);
       add_commit (p);
@@ -281,6 +302,7 @@ plan_copyup (bool is_dir, bool with_data, bool detached, struct plan *p)
      later made inside the directory, is enough to keep it.  */
   add_dir_name (p, ST_SYNC, R_SRC_DIR, N_NONE, SV_NEW);
   add_dir_name (p, ST_RESTORE_TIMES, R_SRC_DIR, N_NONE, SV_NEW);
+  return plan_check (p);
 }
 
 static error_t
@@ -318,7 +340,7 @@ plan_rename_file (const struct slot *src, const struct slot *dst,
   add_commit (p);
   add_dir_name (p, ST_SYNC, R_SRC_DIR, N_NONE, SV_NEW);
   add (p, ST_GUARD_CLEAR, SV_NEW);
-  return 0;
+  return plan_check (p);
 }
 
 static error_t
@@ -387,7 +409,7 @@ plan_rename_dir (const struct slot *src, const struct slot *dst,
     }
   if (move_dst_out)
     add_dir_name (p, ST_PURGE_WORK, R_STAGING, N_TMP1, SV_NEW);
-  return 0;
+  return plan_check (p);
 }
 
 error_t

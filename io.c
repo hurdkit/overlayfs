@@ -294,20 +294,28 @@ netfs_S_io_map (struct protid *user, mach_port_t *rdobj,
   return 0;
 }
 
-static void
+/* Drop set-id bits after a content/owner change by a non-root
+   caller (Linux semantics).  Returns the chmod error, if any:
+   callers must fail the operation rather than report success
+   with the bits still set, or a non-root write leaves a set-id
+   file set-id.  A no-op (directory, no bits, root caller) is 0. */
+static error_t
 drop_setid_after_change (struct iouser *cred, struct node *np,
 			 struct upper_obj *up, bool even_root)
 {
   mode_t mode = np->nn_stat.st_mode, kill = S_ISUID;
+  error_t err;
 
   /* The setgid bit without group execute marks mandatory locking, not
      a privilege.  */
   if (mode & S_IXGRP)
     kill |= S_ISGID;
   if (S_ISDIR (mode) || !(mode & kill) || (!even_root && is_root (cred)))
-    return;
-  if (layer_chmod (up, (mode & ~kill) & 07777) == 0)
+    return 0;
+  err = layer_chmod (up, (mode & ~kill) & 07777);
+  if (!err)
     np->nn_stat.st_mode = mode & ~kill;
+  return err;
 }
 
 /* NP locked by the overlay's own count.  */
@@ -329,7 +337,7 @@ set_size (struct iouser *cred, struct node *np, loff_t size)
       err = layer_set_size (io, size);
     }
   if (!err)
-    drop_setid_after_change (cred, np, node_upper (np), false);
+    err = drop_setid_after_change (cred, np, node_upper (np), false);
   return err;
 }
 
@@ -465,7 +473,7 @@ netfs_attempt_write (struct iouser *cred, struct node *np, loff_t offset,
       err = layer_write (io, offset, len, data);
     }
   if (!err)
-    drop_setid_after_change (cred, np, node_upper (np), false);
+    err = drop_setid_after_change (cred, np, node_upper (np), false);
   node_lock_disown ();
   return err;
 }
@@ -502,7 +510,7 @@ netfs_attempt_chown (struct iouser *cred, struct node *np, uid_t uid,
   /* Linux drops the bits on every chown of a non-directory, root's
      too.  */
   if (!err)
-    drop_setid_after_change (cred, np, up, true);
+    err = drop_setid_after_change (cred, np, up, true);
   if (!err)
     err = node_refresh_stat (np);
   node_lock_disown ();

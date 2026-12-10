@@ -265,6 +265,10 @@ struct plan
   /* Index of the one step before the commit that cannot be undone (a
      link that replaced a file), or PLAN_MAX_STEPS.  */
   unsigned irreversible;
+  /* Latched by add() on planner overflow (steps past
+     PLAN_MAX_STEPS are dropped into a scratch slot): planners
+     return ENOSPC and the executor never sees a truncated plan. */
+  unsigned overflow;
   struct step steps[PLAN_MAX_STEPS];
 };
 
@@ -286,7 +290,7 @@ error_t plan_mkdir (const struct slot *s, struct plan *p);
    for O_TRUNC and for anything but a regular file.  DETACHED plans an
    unnamed copy with no link step.  The steps before P->commit name
    nothing and may run without mut_lock.  */
-void plan_copyup (bool is_dir, bool with_data, bool detached,
+error_t plan_copyup (bool is_dir, bool with_data, bool detached,
 		  struct plan *p);
 /* SRC's object is in upper already if it is a non-directory (the shell
    copied it up).  DST->dir_empty and DST->upper_bare must be filled for

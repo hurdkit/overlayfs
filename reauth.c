@@ -65,20 +65,47 @@
 #include <mach/task_special_ports.h>
 #include <refcount.h>
 
-/* Child auth handle registered via fsys_init (--child-auth-handle),
-   or MACH_PORT_NULL.  Set once at startup; read on every reauth. */
+/* Child handles registered via fsys_init, or MACH_PORT_NULL.
+   All three share one mutex and a borrowed-reference contract:
+   getters return a +1 reference the caller must drop with
+   mach_port_deallocate; setters take ownership of the passed
+   handle (the old one is dropped under the lock).  The lock is
+   what makes replacement safe: a reader can never capture a
+   name that set-then-deallocate has just freed (and Mach may
+   have reused), and the dealloc-then-publish window in
+   fsys_init cannot be observed.  Holds are brief (one load +
+   one mod_refs); no RPC runs under the lock. */
+static pthread_mutex_t child_handles_lock = PTHREAD_MUTEX_INITIALIZER;
 static auth_t child_auth_handle = MACH_PORT_NULL;
+
+static mach_port_t
+borrow_handle (mach_port_t h)
+{
+  if (h != MACH_PORT_NULL)
+    mach_port_mod_refs (mach_task_self (), h, MACH_PORT_RIGHT_SEND, 1);
+  return h;
+}
 
 void
 reauth_set_child_auth (auth_t handle)
 {
+  auth_t old;
+  pthread_mutex_lock (&child_handles_lock);
+  old = child_auth_handle;
   child_auth_handle = handle;
+  pthread_mutex_unlock (&child_handles_lock);
+  if (old != MACH_PORT_NULL)
+    mach_port_deallocate (mach_task_self (), old);
 }
 
 auth_t
 reauth_child_auth (void)
 {
-  return child_auth_handle;
+  auth_t h;
+  pthread_mutex_lock (&child_handles_lock);
+  h = borrow_handle (child_auth_handle);
+  pthread_mutex_unlock (&child_handles_lock);
+  return h;
 }
 
 /* Child proc handle registered via fsys_init, or MACH_PORT_NULL.
@@ -90,33 +117,51 @@ static mach_port_t child_proc_handle = MACH_PORT_NULL;
 void
 reauth_set_child_proc (mach_port_t handle)
 {
+  mach_port_t old;
+  pthread_mutex_lock (&child_handles_lock);
+  old = child_proc_handle;
   child_proc_handle = handle;
+  pthread_mutex_unlock (&child_handles_lock);
+  if (old != MACH_PORT_NULL)
+    mach_port_deallocate (mach_task_self (), old);
 }
 
 mach_port_t
 reauth_child_proc (void)
 {
-  return child_proc_handle;
+  mach_port_t h;
+  pthread_mutex_lock (&child_handles_lock);
+  h = borrow_handle (child_proc_handle);
+  pthread_mutex_unlock (&child_handles_lock);
+  return h;
 }
 
 /* Child exec-server file port (see reauth.h).  Discovered by the
    namespace registration thread below; read by exec.c on the
-   file_exec_paths hot path, so it is a plain load with no lock
-   (set once per registration, replaced only on re-registration;
-   a torn read at worst forwards one exec to the previous child's
-   exec server, which is dead and fails cleanly). */
+   file_exec_paths hot path under child_handles_lock (borrowed
+   reference, dropped by the caller after the forward). */
 static mach_port_t child_exec_handle = MACH_PORT_NULL;
 
 void
 reauth_set_child_exec (mach_port_t handle)
 {
+  mach_port_t old;
+  pthread_mutex_lock (&child_handles_lock);
+  old = child_exec_handle;
   child_exec_handle = handle;
+  pthread_mutex_unlock (&child_handles_lock);
+  if (old != MACH_PORT_NULL)
+    mach_port_deallocate (mach_task_self (), old);
 }
 
 mach_port_t
 reauth_child_exec (void)
 {
-  return child_exec_handle;
+  mach_port_t h;
+  pthread_mutex_lock (&child_handles_lock);
+  h = borrow_handle (child_exec_handle);
+  pthread_mutex_unlock (&child_handles_lock);
+  return h;
 }
 
 /* HURD_PID_KERNEL (hurd/include/pids.h): the kernel task's pid in
@@ -215,12 +260,12 @@ find_pid_by_argv0 (mach_port_t child_proc,
    relayed, and proc_task2proc there fails ESRCH.  Best-effort and
    idempotent (EBUSY on re-registration): on any failure autostart
    simply keeps the top-level proc/auth behaviour.  Runs on a
-   detached thread; reads child_proc_handle under no lock (set
-   once before creation, replaced only on re-registration). */
+   detached thread; borrows child_proc_handle via the getter
+   (dropped on every exit path below). */
 static void *
 register_namespace_thread (void *arg)
 {
-  mach_port_t child_proc = child_proc_handle;
+  mach_port_t child_proc = reauth_child_proc ();
   int attempt;
 
   (void) arg;
@@ -365,10 +410,7 @@ register_namespace_thread (void *arg)
 		  if (!err && MACH_PORT_VALID (eroot)
 		      && eretry == FS_RETRY_NORMAL && ename[0] == '\0')
 		    {
-		      if (child_exec_handle != MACH_PORT_NULL)
-			mach_port_deallocate (mach_task_self (),
-					      child_exec_handle);
-		      child_exec_handle = eroot;
+		      reauth_set_child_exec (eroot);
 		    }
 		  else if (MACH_PORT_VALID (eroot))
 		    mach_port_deallocate (mach_task_self (), eroot);
@@ -376,6 +418,7 @@ register_namespace_thread (void *arg)
 		}
 	      }
 	  }
+	  mach_port_deallocate (mach_task_self (), child_proc);
 	  return NULL;
 	}
       {
@@ -384,6 +427,7 @@ register_namespace_thread (void *arg)
       }
     }
   fprintf (stderr, "overlayfs: namespace: kernel pid not found\n");
+  mach_port_deallocate (mach_task_self (), child_proc);
   return NULL;
 }
 
@@ -547,7 +591,8 @@ netfs_S_io_reauthenticate (struct protid *user, mach_port_t rend_port)
      top-side completion below so both rendezvous registrations race
      the client's auth_user_authenticate wherever it lands. */
   struct child_reauth_args *a = NULL;
-  if (child_auth_handle != MACH_PORT_NULL)
+  auth_t borrowed_auth = reauth_child_auth ();
+  if (borrowed_auth != MACH_PORT_NULL)
     {
       a = malloc (sizeof *a);
       if (a)
@@ -557,7 +602,10 @@ netfs_S_io_reauthenticate (struct protid *user, mach_port_t rend_port)
 	  pthread_mutex_init (&a->lock, NULL);
 	  pthread_cond_init (&a->done_cond, NULL);
 	  a->refs = 2;		/* relay thread + this caller */
-	  a->child_auth = child_auth_handle;
+	  /* The getter's +1 is the thread's own reference (dropped
+	     by child_reauth_release); no extra mod_refs needed. */
+	  a->child_auth = borrowed_auth;
+	  borrowed_auth = MACH_PORT_NULL;
 	  /* The thread owns its own references: rend_port arrives as a
 	     MOVE_SEND-style message right that the top-side completion
 	     below also consumes, and newright is deallocated below
@@ -568,8 +616,6 @@ netfs_S_io_reauthenticate (struct protid *user, mach_port_t rend_port)
 			      MACH_PORT_RIGHT_SEND, 1);
 	  mach_port_mod_refs (mach_task_self (), newright,
 			      MACH_PORT_RIGHT_SEND, 1);
-	  mach_port_mod_refs (mach_task_self (), child_auth_handle,
-			      MACH_PORT_RIGHT_SEND, 1);
 	  a->rend_port = rend_port;
 	  a->newright = newright;
 	  if (pthread_create (&th, NULL, child_reauth_thread, a) == 0)
@@ -578,7 +624,7 @@ netfs_S_io_reauthenticate (struct protid *user, mach_port_t rend_port)
 	    {
 	      mach_port_deallocate (mach_task_self (), rend_port);
 	      mach_port_deallocate (mach_task_self (), newright);
-	      mach_port_deallocate (mach_task_self (), child_auth_handle);
+	      mach_port_deallocate (mach_task_self (), a->child_auth);
 	      pthread_mutex_destroy (&a->lock);
 	      pthread_cond_destroy (&a->done_cond);
 	      free (a);
@@ -588,6 +634,9 @@ netfs_S_io_reauthenticate (struct protid *user, mach_port_t rend_port)
 	    }
 	}
     }
+
+  if (borrowed_auth != MACH_PORT_NULL)
+    mach_port_deallocate (mach_task_self (), borrowed_auth);
 
   err = iohelp_reauth (&newpi->user, netfs_auth_server_port, rend_port,
 		       newright, 1);
@@ -662,18 +711,17 @@ netfs_S_fsys_init (struct netfs_control *cntl,
 		   mach_port_t proc, auth_t auth)
 {
   (void) cntl;
-  if (child_auth_handle != MACH_PORT_NULL)
-    mach_port_deallocate (mach_task_self (), child_auth_handle);
-  if (child_proc_handle != MACH_PORT_NULL)
-    mach_port_deallocate (mach_task_self (), child_proc_handle);
-  child_proc_handle = proc;
+  /* Publish-then-drop via the setters (each drops the old handle
+     under lock discipline): no window where the globals hold a
+     freed name, and no leak of the replaced references. */
+  reauth_set_child_proc (proc);
   /* Reply first (startup is single-threaded and blocks on this):
      the handler itself is just the store below.  Namespace
      registration runs on a detached thread for the same reason:
      proc_make_task_namespace blocks on the top proc server, which
      must not delay startup's fsys_init reply. */
   fsys_init_reply (reply, reply_type, 0);
-  child_auth_handle = auth;
+  reauth_set_child_auth (auth);
   if (proc != MACH_PORT_NULL)
     {
       pthread_t th;

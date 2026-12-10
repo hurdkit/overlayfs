@@ -294,6 +294,9 @@ fshelp_start_translator_long (fshelp_open_fn_t underlying_open_fn,
   mach_port_t task = MACH_PORT_NULL;
   mach_port_t prev_notify, proc, saveport;
   mach_port_t saved_auth = MACH_PORT_NULL;
+  mach_port_t child_auth = MACH_PORT_NULL;  /* borrowed refs, dropped
+					       after substitution */
+  mach_port_t child_proc = MACH_PORT_NULL;
   int deallocate_proc;
   int substituted_auth = 0;
   int substituted_proc = 0;
@@ -314,8 +317,8 @@ fshelp_start_translator_long (fshelp_open_fn_t underlying_open_fn,
      create to the child proc server, which creates their records;
      proc_task2proc below retries briefly to cover the relay race. */
   {
-    mach_port_t child_auth = reauth_child_auth ();
-    mach_port_t child_proc = reauth_child_proc ();
+    child_auth = reauth_child_auth ();
+    child_proc = reauth_child_proc ();
     /* setnullauth translators (/hurd/null, /hurd/mtab) drop all
        credentials right after startup, reauthenticating every
        inherited port with an empty handle derived from their
@@ -389,12 +392,11 @@ fshelp_start_translator_long (fshelp_open_fn_t underlying_open_fn,
 	    struct protid *rootpi = NULL;
 	    struct peropen rootctx =
 	      { .root_parent = ports[INIT_PORT_CWDIR] };
-	    /* The peropen owns its root_parent reference (libnetfs
-	       getroot consumes the dotdot right); take our own +1
-	       so the caller's CWDIR copy can be dropped freely. */
-	    mach_port_mod_refs (mach_task_self (),
-				ports[INIT_PORT_CWDIR],
-				MACH_PORT_RIGHT_SEND, 1);
+	    /* netfs_make_peropen takes its OWN +1 on root_parent
+	       (make-peropen.c), so no extra reference is owed here:
+	       the caller's CWDIR copy stays owned by the caller.
+	       (An earlier +1 here leaked one send right per
+	       substituted autostart on the success path.) */
 	    /* Mirror the replaced auth handle's ids into the swap
 	       protid (libnetfs getroot builds its iouser from the
 	       caller's presented ids).  A {0} simple iouser would
@@ -492,23 +494,48 @@ fshelp_start_translator_long (fshelp_open_fn_t underlying_open_fn,
 		  }
 		if (rootuser)
 		  iohelp_free_iouser (rootuser);
-		if (rerr)
-		  {
-		    /* Swap failed: drop the root_parent ref taken
-		       above (on success the peropen owns it). */
-		    mach_port_deallocate (mach_task_self (),
-					  ports[INIT_PORT_CWDIR]);
-		    if (rootpo)
-		      netfs_release_peropen (rootpo);
-		  }
+		if (rerr && rootpo)
+		  /* Swap failed after peropen creation: release it
+		     (its root_parent ref goes with it).  No CWDIR
+		     reference of ours to drop: make_peropen took
+		     its own. */
+		  netfs_release_peropen (rootpo);
 	      }
 	  }
       }
   }
 
+  /* Drop the borrowed child refs from the getters: ports[] holds
+     its own +1s (taken at substitution) and the ESRCH fallback
+     restores saved_auth, so nothing here needs them past this
+     point.  On the non-substituted path they were never used. */
+  if (child_auth != MACH_PORT_NULL)
+    mach_port_deallocate (mach_task_self (), child_auth);
+  if (child_proc != MACH_PORT_NULL)
+    mach_port_deallocate (mach_task_self (), child_proc);
+
   executable = file_name_lookup (name, O_EXEC, 0);
   if (executable == MACH_PORT_NULL)
-    return errno;
+    {
+      /* Undo the substitution before bailing: restore the caller's
+	 AUTH handle into the ports array and drop our +1 refs on
+	 the child handles, or both rights leak (and the array is
+	 left pointing at the child's auth for the next fetch). */
+      if (substituted_auth)
+	{
+	  mach_port_deallocate (mach_task_self (),
+				ports[INIT_PORT_AUTH]);
+	  ports[INIT_PORT_AUTH] = saved_auth;
+	  saved_auth = MACH_PORT_NULL;
+	}
+      if (substituted_proc)
+	{
+	  mach_port_deallocate (mach_task_self (),
+				ports[INIT_PORT_PROC]);
+	  ports[INIT_PORT_PROC] = MACH_PORT_NULL;
+	}
+      return errno;
+    }
 
   err = mach_port_allocate (mach_task_self (),
                             MACH_PORT_RIGHT_RECEIVE,
@@ -682,6 +709,28 @@ fshelp_start_translator_long (fshelp_open_fn_t underlying_open_fn,
     task_terminate (task);
 
  lose:
+  /* Failure after substitution but before the late saved_auth
+     cleanup: put the caller's AUTH back and drop our child refs,
+     or the ports array keeps child handles (leaked + wrong for
+     the next fetch).  No-ops on the paths that already restored. */
+  if (saved_auth != MACH_PORT_NULL)
+    {
+      if (substituted_auth)
+	{
+	  mach_port_deallocate (mach_task_self (),
+				ports[INIT_PORT_AUTH]);
+	  ports[INIT_PORT_AUTH] = saved_auth;
+	}
+      else
+	mach_port_deallocate (mach_task_self (), saved_auth);
+      saved_auth = MACH_PORT_NULL;
+    }
+  if (substituted_proc && ports[INIT_PORT_PROC] != MACH_PORT_NULL)
+    {
+      mach_port_deallocate (mach_task_self (),
+			    ports[INIT_PORT_PROC]);
+      ports[INIT_PORT_PROC] = MACH_PORT_NULL;
+    }
   if (bootstrap != MACH_PORT_NULL)
     mach_port_destroy (mach_task_self (), bootstrap);
   if (executable != MACH_PORT_NULL)
