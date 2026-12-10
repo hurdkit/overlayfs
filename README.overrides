@@ -1,16 +1,17 @@
 # Overlayfs override files
 
-Five files pre-empt libnetfs/libfshelp symbols so a subhurd child
-can be served by this top-level translator. Three are deliberate
-near-copies of upstream Hurd files; two are original.
+Three files pre-empt libnetfs/libfshelp symbols so a subhurd child
+can be served by this top-level translator. Two are deliberate
+near-copies of upstream Hurd files; one (`reauth.c`) is original
+and also carries the dead-name sweep. (The former `fetch-root.c`
+cancellation-safe override was promoted to libfshelp upstream and
+deleted here.)
 
 | File | Upstream twin | Local delta |
 |---|---|---|
 | `autostart.c` | `libfshelp/start-translator-long.c` | Child proc/auth substitution for autostarted translators; procfs-scoped CRDIR/stderr relay cover; ESRCH fallback to top pair; 30s startup bound |
-| `fetch-root.c` | `libfshelp/fetch-root.c` | Cancellation disabled around the fetch (a cancelled fetch strands TRANSBOX_STARTING forever) |
 | `exec.c` | `libnetfs/file-exec.c` | Child auth handle for pre-exec reauth; child exec-server routing; dead-top-exec cache invalidation |
-| `reauth.c` | (original) | Cross-auth `io_reauthenticate` relay; child proc namespace registration; child exec discovery |
-| `dead-name.c` | (original) | Retained-node teardown sweep on translator death |
+| `reauth.c` | (original) | Cross-auth `io_reauthenticate` relay; child proc namespace registration; child exec discovery; dead-name sweep + `ports_no_senders` override (folded from the former `dead-name.c`) |
 
 ## Rebasing against a new Hurd
 

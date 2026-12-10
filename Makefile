@@ -62,7 +62,7 @@ CROSS_READELF  ?= $(HURD_PREFIX)/bin/x86_64-gnu-readelf
 PURE = merge.c wire.c ino.c
 TXN = txn_plan.c txn_exec.c
 SRCS = main.c node.c lookup.c readdir.c io.c copyup.c mutate.c reauth.c \
-       autostart.c fetch-root.c dead-name.c layer_hurd.c exec.c $(TXN) $(PURE)
+       autostart.c layer_hurd.c exec.c $(TXN) $(PURE)
 HDRS = overlayfs.h layer.h merge.h ino.h node.h open.h stats.h protid.h \
        txn.h copyup.h reauth.h
 STUBS = fs_S.h io_S.h ifsock_S.h fsys_reply_U.h
