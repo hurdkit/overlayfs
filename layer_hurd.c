@@ -28,6 +28,7 @@
 #include <hurd/auth.h>
 #include <hurd/fs.h>
 #include <hurd/ifsock.h>
+#include <hurd/interrupt.h>
 #include <hurd/io.h>
 #include <hurd/paths.h>
 #include <hurd/signal.h>
@@ -42,6 +43,197 @@
 #include <stdio.h>
 #include <time.h>
 #include <unistd.h>
+#include <pthread.h>
+
+static error_t layer_err (kern_return_t err);
+
+/* Layer-RPC deadlines (--layer-timeout=SECONDS).
+
+   A layer is another server: a hung one must not wedge the overlay
+   forever while holding a node lock (or mut_lock, stalling every
+   mutation).  Each MIG call into a layer is bracketed by
+   rpc_begin (port) / rpc_end, which record a per-thread deadline in
+   a table keyed by thread, remembering the TARGET port of the call
+   in flight.  A watchdog thread that finds a deadline passed sends
+   interrupt_operation to that port: libports-based servers (ext2fs,
+   libnetfs, libdiskfs) then cancel the serving thread for the
+   wedged request and reply EINTR, which our stub returns and
+   rpc_end maps to ETIMEDOUT.  Our own thread is never touched.
+
+   Why not hurd_thread_cancel (the obvious mechanism, and the one
+   _hurd_intr_rpc_mach_msg honours)?  Measured live: cancelling a
+   thread inside a client stub aborts it -- glibc's thread-cancel.c
+   hurd_check_cancel asserts when cancellation is delivered inside a
+   critical section, and stub setup/teardown (malloc, mutex fast
+   paths) holds one at arbitrary points; the whole overlay task died
+   with SIGABRT on the first timed-out call.  libports cancelling its
+   own demuxer threads is safe because those threads block in plain
+   mach_msg with no critical section held.  Server-side interrupt
+   has none of these hazards; its cost is collateral: interrupt hits
+   every in-flight RPC on that one port object, so a sibling thread
+   sharing the object fails transiently with EINTR.  A port wedged
+   on a hung layer leaves its siblings wedged anyway.
+
+   rpc_end takes the RAW stub return and returns the mapped error_t:
+   call sites write "err = rpc_end (mig (...))" and never layer_err
+   the result themselves.  (layer_err cannot run first: it maps the
+   plain EINTR of a cancelled stub to EIO, losing the timeout.)
+
+   The deadline is per RPC, not per operation: only the single call
+   in flight is bounded, so a long copy-up of many chunks is bounded
+   chunk by chunk.  0 (the default when the option is absent)
+   disables the watchdog: rpc_begin is a no-op and rpc_end is just
+   layer_err, so behaviour is exactly as before this option.
+
+   Slots are claimed once per thread (TLS) and never recycled: the
+   table holds RPC_WATCHDOG_MAX threads, far above libnetfs's pool,
+   and a thread that somehow cannot claim one runs unbounded rather
+   than blocking.  Threads are long-lived in the pool, so the claim
+   count tracks pool size, not operations. */
+
+#define RPC_WATCHDOG_MAX 1024
+
+struct rpc_slot
+{
+  mach_port_t port;         /* target of the call in flight */
+  uint64_t deadline_ms;     /* CLOCK_MONOTONIC ms; 0 = idle */
+  unsigned depth;           /* nested brackets (lookup_one in probe) */
+};
+
+static struct rpc_slot rpc_slots[RPC_WATCHDOG_MAX];
+static pthread_mutex_t rpc_slots_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local struct rpc_slot *rpc_my_slot;
+static atomic_ulong rpc_next_slot;
+static atomic_bool rpc_watchdog_failed;
+static atomic_bool rpc_watchdog_started;
+
+/* Configured timeout in milliseconds (0 = disabled).  Written once
+   by layer_set_timeout from main.c before layer_open_* run. */
+static atomic_ulong rpc_timeout_ms;
+
+static uint64_t
+now_ms (void)
+{
+  struct timespec ts;
+  clock_gettime (CLOCK_MONOTONIC, &ts);
+  return (uint64_t) ts.tv_sec * 1000 + (uint64_t) ts.tv_nsec / 1000000;
+}
+
+static void
+rpc_begin (mach_port_t port)
+{
+  unsigned long t = atomic_load (&rpc_timeout_ms);
+  struct rpc_slot *s;
+  if (!t)
+    return;
+  s = rpc_my_slot;
+  if (!s)
+    {
+      unsigned idx = atomic_fetch_add (&rpc_next_slot, 1);
+      if (idx >= RPC_WATCHDOG_MAX)
+	return;
+      s = &rpc_slots[idx];
+      rpc_my_slot = s;
+    }
+  pthread_mutex_lock (&rpc_slots_lock);
+  s->port = port;
+  s->deadline_ms = now_ms () + t;
+  s->depth++;
+  pthread_mutex_unlock (&rpc_slots_lock);
+}
+
+/* Close one bracket on the RAW stub return ERR: drop one nesting
+   level, report ETIMEDOUT for a watchdog interruption (EINTR with
+   the deadline passed; the layer cancelled server-side and our stub
+   returned EINTR), and map everything else through layer_err. */
+static error_t
+rpc_end (error_t err)
+{
+  unsigned long t = atomic_load (&rpc_timeout_ms);
+  struct rpc_slot *s = rpc_my_slot;
+  bool timed_out = false;
+  if (t && s)
+    {
+      pthread_mutex_lock (&rpc_slots_lock);
+      /* Read the deadline BEFORE clearing it at depth zero. */
+      timed_out = (err == EINTR && s->deadline_ms != 0
+		   && now_ms () >= s->deadline_ms);
+      if (s->depth > 0 && --s->depth == 0)
+	{
+	  s->deadline_ms = 0;
+	  s->port = MACH_PORT_NULL;
+	}
+      pthread_mutex_unlock (&rpc_slots_lock);
+    }
+  return timed_out ? ETIMEDOUT : layer_err (err);
+}
+
+static void *
+rpc_watchdog (void *arg)
+{
+  (void) arg;
+  for (;;)
+    {
+      struct timespec pause = { 0, 50 * 1000 * 1000 }; /* 50 ms */
+      mach_port_t targets[RPC_WATCHDOG_MAX];
+      unsigned ntargets = 0;
+      uint64_t now;
+      nanosleep (&pause, NULL);
+      now = now_ms ();
+      pthread_mutex_lock (&rpc_slots_lock);
+      for (unsigned i = 0; i < RPC_WATCHDOG_MAX; i++)
+	{
+	  struct rpc_slot *s = &rpc_slots[i];
+	  if (s->deadline_ms && now >= s->deadline_ms
+	      && MACH_PORT_VALID (s->port))
+	    targets[ntargets++] = s->port;
+	}
+      pthread_mutex_unlock (&rpc_slots_lock);
+      /* Interrupt outside the lock: the RPC to a wedged server may
+	 itself block (a libports server queues the cancels before
+	 replying, and its cancel batch can wait on its own threads). */
+      for (unsigned i = 0; i < ntargets; i++)
+	{
+	  /* The timeout arg is unused by libports servers (all
+	     current RPCs on the object are cancelled); pass 0.  The
+	     return is ignored.  Known limit (measured): a server
+	     whose demuxer thread is itself blocked in the wedged
+	     handler may not process the interrupt either (libnetfs
+	     dispatch), and our own call then blocks the watchdog
+	     until it answers; the bound is best-effort against
+	     servers that dispatch interrupt on a free thread, which
+	     is the common libdiskfs/ext2fs shape. */
+	  interrupt_operation (targets[i], 0);
+	}
+    }
+  return NULL;
+}
+
+void
+layer_set_timeout (unsigned long seconds)
+{
+  if (!seconds)
+    return;
+  if (atomic_exchange (&rpc_watchdog_started, true))
+    return;                 /* already armed; ignore later calls */
+  atomic_store (&rpc_timeout_ms, seconds * 1000UL);
+  pthread_t th;
+  if (pthread_create (&th, NULL, rpc_watchdog, NULL) == 0)
+    pthread_detach (th);
+  else
+    {
+      /* No enforcer: disarm rather than leave deadlines that are
+	 recorded but never enforced. */
+      atomic_store (&rpc_timeout_ms, 0);
+      atomic_store (&rpc_watchdog_failed, true);
+    }
+}
+
+bool
+layer_timeout_failed (void)
+{
+  return atomic_load (&rpc_watchdog_failed);
+}
 
 /* st_fsid of each layer root.  Written by layer_open_root before the
    server loop starts.  */
@@ -77,17 +269,22 @@ reauthenticate (mach_port_t *obj)
   error_t err;
 
   OVL_COUNT (rpc_reauth);
+  rpc_begin (*obj);
   err = io_reauthenticate (*obj, ref, MACH_MSG_TYPE_MAKE_SEND);
+  err = rpc_end (err);
   if (!err)
-    err = __USEPORT (AUTH, auth_user_authenticate (port, ref,
+    {
+      rpc_begin (getauth ());
+      err = rpc_end (__USEPORT (AUTH, auth_user_authenticate (port, ref,
 						   MACH_MSG_TYPE_MAKE_SEND,
-						   &fresh));
+						   &fresh)));
+    }
   mach_port_destroy (mach_task_self (), ref);
   port_drop (*obj);
   *obj = fresh;
   if (!err && !MACH_PORT_VALID (fresh))
     err = EIO;
-  return layer_err (err);
+  return err;
 }
 
 /* One dir_lookup of at most one component.  A reply that would send us
@@ -101,10 +298,12 @@ lookup_one (mach_port_t dir, const char *name, int flags, mach_port_t *out)
   error_t err;
 
   OVL_COUNT (rpc_dir_lookup);
+  rpc_begin (dir);
   err = dir_lookup (dir, (char *) name, flags, 0, &do_retry, retry_name,
 		    &port);
+  err = rpc_end (err);
   if (err)
-    return layer_err (err);
+    return err;
   if (retry_name[0] != '\0' || !MACH_PORT_VALID (port)
       || (do_retry != FS_RETRY_NORMAL && do_retry != FS_RETRY_REAUTH))
     {
@@ -173,7 +372,8 @@ static error_t
 stat_port (mach_port_t port, io_statbuf_t *st)
 {
   OVL_COUNT (rpc_io_stat);
-  return layer_err (io_stat (port, st));
+  rpc_begin (port);
+  return rpc_end (io_stat (port, st));
 }
 
 /* Stat an object of LAYER.  An object on another filesystem than its
@@ -584,9 +784,11 @@ layer_read (const struct layer_io *io, off_t off, size_t *len, void *buf)
   error_t err;
 
   OVL_COUNT (rpc_io_read);
+  rpc_begin (io->handle);
   err = io_read (io->handle, &data, &got, off, want);
+  err = rpc_end (err);
   if (err)
-    return layer_err (err);
+    return err;
   if (got > want)
     err = EIO;
   else if (data != buf)
@@ -607,7 +809,8 @@ layer_get_translator (const struct layer_obj *obj, char **argz,
   error_t err;
 
   OVL_COUNT (rpc_other);
-  err = layer_err (file_get_translator (obj->handle, &data, &len));
+  rpc_begin (obj->handle);
+  err = rpc_end (file_get_translator (obj->handle, &data, &len));
   if (err)
     return err;
   if (len == 0 || len > TRANSLATOR_MAX || data[len - 1] != '\0')
@@ -642,7 +845,8 @@ layer_readdir (const struct layer_io *dir,
       error_t err, end = 0;
 
       OVL_COUNT (rpc_dir_readdir);
-      err = layer_err (dir_readdir (dir->handle, &data, &len, total, -1,
+      rpc_begin (dir->handle);
+      err = rpc_end (dir_readdir (dir->handle, &data, &len, total, -1,
 				    READDIR_CHUNK, &amount));
       if (err)
 	return err;
@@ -674,7 +878,8 @@ layer_map (const struct layer_io *io, uintptr_t *rdobj, uintptr_t *wrobj)
   error_t err;
 
   OVL_COUNT (rpc_other);
-  err = layer_err (io_map (io->handle, &rd, &wr));
+  rpc_begin (io->handle);
+  err = rpc_end (io_map (io->handle, &rd, &wr));
   if (!err)
     {
       *rdobj = rd;
@@ -697,7 +902,8 @@ layer_getsockaddr (const struct layer_obj *obj, uintptr_t *addr)
   if (err)
     return err;
   OVL_COUNT (rpc_other);
-  err = layer_err (ifsock_getsockaddr (sock, &port));
+  rpc_begin (sock);
+  err = rpc_end (ifsock_getsockaddr (sock, &port));
   port_drop (sock);
   if (!err)
     *addr = port;
@@ -708,7 +914,8 @@ error_t
 layer_statfs (const struct layer_obj *obj, void *statfs_buf)
 {
   OVL_COUNT (rpc_other);
-  return layer_err (file_statfs (obj->handle, statfs_buf));
+  rpc_begin (obj->handle);
+  return rpc_end (file_statfs (obj->handle, statfs_buf));
 }
 
 /* ---- changing the upper layer ---- */
@@ -769,7 +976,8 @@ write_all (mach_port_t port, off_t off, const char *buf, size_t len)
       if (!err)
 	{
 	  OVL_COUNT (rpc_other);
-	  err = layer_err (io_write (port, (char *) buf, len, off, &done));
+	  rpc_begin (port);
+	  err = rpc_end (io_write (port, (char *) buf, len, off, &done));
 	}
       if (err)
 	return err;
@@ -791,7 +999,8 @@ layer_write (const struct layer_io *io, off_t off, size_t *len,
   if (err)
     return err;
   OVL_COUNT (rpc_other);
-  err = layer_err (io_write (io->handle, (char *) buf, *len, off, &done));
+  rpc_begin (io->handle);
+  err = rpc_end (io_write (io->handle, (char *) buf, *len, off, &done));
   if (!err && done > *len)
     err = EIO;
   if (!err)
@@ -806,7 +1015,8 @@ layer_set_size (const struct layer_io *io, off_t size)
   if (err)
     return err;
   OVL_COUNT (rpc_other);
-  return layer_err (file_set_size (io->handle, size));
+  rpc_begin (io->handle);
+  return rpc_end (file_set_size (io->handle, size));
 }
 
 error_t
@@ -816,7 +1026,8 @@ layer_chmod (struct upper_obj *obj, uint32_t mode)
   if (err)
     return err;
   OVL_COUNT (rpc_other);
-  return layer_err (file_chmod (obj->o.handle, mode & 07777));
+  rpc_begin (obj->o.handle);
+  return rpc_end (file_chmod (obj->o.handle, mode & 07777));
 }
 
 error_t
@@ -826,7 +1037,8 @@ layer_chown (struct upper_obj *obj, uint32_t uid, uint32_t gid)
   if (err)
     return err;
   OVL_COUNT (rpc_other);
-  return layer_err (file_chown (obj->o.handle, uid, gid));
+  rpc_begin (obj->o.handle);
+  return rpc_end (file_chown (obj->o.handle, uid, gid));
 }
 
 error_t
@@ -836,7 +1048,8 @@ layer_chauthor (struct upper_obj *obj, uint32_t author)
   if (err)
     return err;
   OVL_COUNT (rpc_other);
-  return layer_err (file_chauthor (obj->o.handle, author));
+  rpc_begin (obj->o.handle);
+  return rpc_end (file_chauthor (obj->o.handle, author));
 }
 
 error_t
@@ -848,8 +1061,10 @@ layer_utimens (struct upper_obj *obj, const struct timespec *atime,
   if (err)
     return err;
   OVL_COUNT (rpc_other);
+  rpc_begin (obj->o.handle);
   err = file_utimens (obj->o.handle, atime ? *atime : omit,
 		      mtime ? *mtime : omit);
+  err = rpc_end (err);
   if (err == MIG_BAD_ID || err == EOPNOTSUPP)
     {
       /* A filesystem from before file_utimens: microseconds, and -1
@@ -871,9 +1086,10 @@ layer_utimens (struct upper_obj *obj, const struct timespec *atime,
 	  if (!mtime)
 	    m = (time_value_t) { st.st_mtim.tv_sec, st.st_mtim.tv_nsec / 1000 };
 	}
-      err = file_utimes (obj->o.handle, a, m);
+      rpc_begin (obj->o.handle);
+      err = rpc_end (file_utimes (obj->o.handle, a, m));
     }
-  return layer_err (err);
+  return err;
 }
 
 error_t
@@ -883,7 +1099,8 @@ layer_chflags (struct upper_obj *obj, uint16_t flags)
   if (err)
     return err;
   OVL_COUNT (rpc_other);
-  return layer_err (file_chflags (obj->o.handle, flags));
+  rpc_begin (obj->o.handle);
+  return rpc_end (file_chflags (obj->o.handle, flags));
 }
 
 error_t
@@ -894,7 +1111,8 @@ layer_set_translator (struct upper_obj *obj, const char *argz,
   if (err)
     return err;
   OVL_COUNT (rpc_other);
-  return layer_err (file_set_translator (obj->o.handle, FS_TRANS_SET, 0, 0,
+  rpc_begin (obj->o.handle);
+  return rpc_end (file_set_translator (obj->o.handle, FS_TRANS_SET, 0, 0,
 					 (char *) argz, argz_len,
 					 MACH_PORT_NULL,
 					 MACH_MSG_TYPE_COPY_SEND));
@@ -904,7 +1122,8 @@ error_t
 layer_sync (const struct layer_obj *obj, bool wait)
 {
   OVL_COUNT (rpc_other);
-  return layer_err (file_sync (obj->handle, wait, 0));
+  rpc_begin (obj->handle);
+  return rpc_end (file_sync (obj->handle, wait, 0));
 }
 
 error_t
@@ -914,7 +1133,8 @@ layer_syncfs (const struct layer_obj *root, bool wait)
   /* Without the children: the overlay is itself a child translator of
      the filesystem that holds upper, and would be asked to sync while
      it waits here.  */
-  return layer_err (file_syncfs (root->handle, wait, 0));
+  rpc_begin (root->handle);
+  return rpc_end (file_syncfs (root->handle, wait, 0));
 }
 
 error_t
@@ -928,7 +1148,8 @@ layer_mkfile (struct upper_obj *dir, uint32_t mode, struct upper_obj *out)
   /* dir_mkfile stores the mode verbatim; callers here pass permission
      bits only, so supply S_IFREG (a missing type made every file the
      overlay created stat as chrdev 0:0). */
-  err = layer_err (dir_mkfile (dir->o.handle, O_NOTRANS,
+  rpc_begin (dir->o.handle);
+  err = rpc_end (dir_mkfile (dir->o.handle, O_NOTRANS,
 			       S_IFREG | (mode & 07777), &port));
   if (!err && !MACH_PORT_VALID (port))
     err = EIO;
@@ -1015,7 +1236,8 @@ layer_lock_exclusive (const struct layer_obj *obj)
   if (err)
     return err;
   OVL_COUNT (rpc_other);
-  err = layer_err (file_lock (port, LOCK_EX | LOCK_NB));
+  rpc_begin (port);
+  err = rpc_end (file_lock (port, LOCK_EX | LOCK_NB));
   if (err)
     port_drop (port);
   return err;
@@ -1032,7 +1254,8 @@ layer_link (struct mut *m, struct upper_obj *dir, const char *name,
   if (err)
     return err;
   OVL_COUNT (rpc_other);
-  return layer_err (dir_link (dir->o.handle, obj->o.handle, (char *) name,
+  rpc_begin (dir->o.handle);
+  return rpc_end (dir_link (dir->o.handle, obj->o.handle, (char *) name,
 			      mode == LINK_EXCL));
 }
 
@@ -1049,7 +1272,8 @@ layer_rename (struct mut *m, struct upper_obj *fromdir, const char *from,
   if (err)
     return err;
   OVL_COUNT (rpc_other);
-  return layer_err (dir_rename (fromdir->o.handle, (char *) from,
+  rpc_begin (fromdir->o.handle);
+  return rpc_end (dir_rename (fromdir->o.handle, (char *) from,
 				todir->o.handle, (char *) to, excl));
 }
 
@@ -1063,7 +1287,8 @@ layer_unlink (struct mut *m, struct upper_obj *dir, const char *name)
   if (err)
     return err;
   OVL_COUNT (rpc_other);
-  return layer_err (dir_unlink (dir->o.handle, (char *) name));
+  rpc_begin (dir->o.handle);
+  return rpc_end (dir_unlink (dir->o.handle, (char *) name));
 }
 
 error_t
@@ -1076,7 +1301,8 @@ layer_rmdir (struct mut *m, struct upper_obj *dir, const char *name)
   if (err)
     return err;
   OVL_COUNT (rpc_other);
-  return layer_err (dir_rmdir (dir->o.handle, (char *) name));
+  rpc_begin (dir->o.handle);
+  return rpc_end (dir_rmdir (dir->o.handle, (char *) name));
 }
 
 error_t
@@ -1092,7 +1318,8 @@ layer_mkdir (struct mut *m, struct upper_obj *dir, const char *name,
   if (err)
     return err;
   OVL_COUNT (rpc_other);
-  err = layer_err (dir_mkdir (dir->o.handle, (char *) name, mode & 07777));
+  rpc_begin (dir->o.handle);
+  err = rpc_end (dir_mkdir (dir->o.handle, (char *) name, mode & 07777));
   if (!err)
     err = lookup_one (dir->o.handle, name, OBJ_FLAGS, &port);
   if (err)

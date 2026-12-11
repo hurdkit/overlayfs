@@ -313,6 +313,18 @@ error_t layer_rmdir (struct mut *m, struct upper_obj *dir,
 error_t layer_mkdir (struct mut *m, struct upper_obj *dir, const char *name,
 		     uint32_t mode, struct upper_obj *out);
 
+/* ---- Layer-RPC timeouts ---- */
+
+/* Bound every RPC into a layer to SECONDS (0 = no bound, the
+   default).  layer_hurd.c brackets each MIG call with a per-thread
+   deadline and a watchdog thread cancels handlers that overrun;
+   the cancelled call reports ETIMEDOUT.  Set once from main.c
+   before the layers are opened.  layer_timeout_failed reports a
+   watchdog that could not be started (the mount still proceeds
+   unbounded, with a warning).  */
+void layer_set_timeout (unsigned long seconds);
+bool layer_timeout_failed (void);
+
 /* ---- Fault hook ---- */
 
 /* Every function that changes a layer starts with this gate.  In

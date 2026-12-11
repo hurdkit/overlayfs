@@ -60,6 +60,7 @@ static const char doc[] =
 #define OPT_WORKDIR_UNDER   0x103
 #define OPT_UPPER_QUOTA     0x104
 #define OPT_WORK_QUOTA      0x105
+#define OPT_LAYER_TIMEOUT   0x106
 
 static const struct argp_option options[] =
 {
@@ -81,6 +82,8 @@ static const struct argp_option options[] =
     "Upper tree byte quota in KiB (0 = unlimited; needs --upperdir)", 0 },
   { "workdir-quota", OPT_WORK_QUOTA, "KIB", 0,
     "Work tree byte quota in KiB (0 = unlimited; needs --workdir)", 0 },
+  { "layer-timeout", OPT_LAYER_TIMEOUT, "SECONDS", 0,
+    "Bound each RPC into a layer to SECONDS (0 = no bound)", 0 },
   { 0 }
 };
 
@@ -90,6 +93,7 @@ static int opt_upper_port = -1, opt_work_port = -1;
 static char *opt_upper_under, *opt_work_under;
 static uint64_t opt_upper_quota, opt_work_quota;
 static bool opt_upper_quota_given, opt_work_quota_given;
+static bool opt_layer_timeout_given;
 
 static char *lower_paths[OVL_MAX_LOWER];
 static unsigned n_lower_paths;
@@ -210,6 +214,23 @@ parse_opt (int key, char *arg, struct argp_state *state)
 	opt_work_quota_given = true;
       }
       return 0;
+    case OPT_LAYER_TIMEOUT:
+      {
+	char *end;
+	unsigned long v;
+	errno = 0;
+	v = strtoul (arg, &end, 10);
+	/* Bound the value so seconds*1000 in layer_hurd.c cannot wrap
+	   to a small (or zero) deadline from a huge count. */
+	if (errno || *arg == '\0' || *arg == '-' || *arg == '+'
+	    || *end != '\0' || v > (ULONG_MAX / 1000))
+	  argp_failure (state, 1, 0, "--layer-timeout must be a seconds count");
+	if (opt_layer_timeout_given)
+	  argp_failure (state, 1, 0, "--layer-timeout given twice");
+	ovl_config.layer_timeout_sec = v;
+	opt_layer_timeout_given = true;
+      }
+      return 0;
     case ARGP_KEY_ARG:
       argp_failure (state, 1, 0, "unexpected argument '%s'", arg);
       return EINVAL;
@@ -296,6 +317,12 @@ netfs_append_args (char **argz, size_t *argz_len)
       snprintf (buf, sizeof buf, "%llu",
 		(unsigned long long) opt_work_quota);
       err = append_opt (argz, argz_len, "workdir-quota", buf);
+    }
+  if (!err && opt_layer_timeout_given)
+    {
+      char buf[32];
+      snprintf (buf, sizeof buf, "%lu", ovl_config.layer_timeout_sec);
+      err = append_opt (argz, argz_len, "layer-timeout", buf);
     }
   (void) opt_upper_port;
   (void) opt_work_port;
@@ -445,6 +472,17 @@ main (int argc, char **argv)
   error_t err;
 
   argp_parse (&argp, argc, argv, 0, 0, 0);
+
+  /* Bound layer RPCs before any layer is opened (mount-time
+     lookups get the same bound).  0/omitted leaves the watchdog
+     off entirely. */
+  if (ovl_config.layer_timeout_sec)
+    {
+      layer_set_timeout (ovl_config.layer_timeout_sec);
+      if (layer_timeout_failed ())
+	fprintf (stderr, "overlayfs: warning: layer-RPC watchdog could "
+		 "not start; layer RPCs unbounded\n");
+    }
 
   task_get_bootstrap_port (mach_task_self (), &bootstrap);
   if (bootstrap == MACH_PORT_NULL)
