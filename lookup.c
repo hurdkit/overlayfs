@@ -98,15 +98,76 @@ netfs_attempt_lookup (struct iouser *user, struct node *dir,
   if (err)
     goto fail;
 
+  /* Integrated top-down scan over NAME and its OCI marker
+     ".wh.<name>": each layer answers for both names, and the first
+     layer that answers for either decides.  A marker in layer k
+     whiteouts the name in every layer below k, and only there: a
+     marker in a lower layer must not hide a name that a higher
+     layer holds (upper wins).  Within one layer the marker wins
+     over a sibling target (as readdir hides it): a directory that
+     holds both the marker and its target is ill-formed, but the
+     two views must still agree.  A NAME that is itself a marker
+     needs no second name: layer_probe already classifies it as a
+     whiteout, and the merge below answers ENOENT. */
   merge_init (&m);
-  unsigned n = node_nlayers (dir);
-  for (unsigned i = 0; i < n; i++)
-    {
-      struct probe p;
-      layer_probe (node_layer_dir (dir, i), name, i + 1 < n, &p);
-      if (!merge_feed (&m, &p))
-	break;
-    }
+  {
+    unsigned n = node_nlayers (dir);
+    char whname[OVL_NAME_MAX + 1];
+    bool want_wh = false;
+    size_t tlen;
+    if (!merge_wh_target (name, len, &tlen) && len + 4 <= OVL_NAME_MAX)
+      {
+        memcpy (whname, ".wh.", 4);
+        memcpy (whname + 4, name, len);
+        whname[len + 4] = '\0';
+        want_wh = true;
+      }
+    for (unsigned i = 0; i < n; i++)
+      {
+        struct probe p;
+        layer_probe (node_layer_dir (dir, i), name, i + 1 < n, &p);
+        if (want_wh && p.kind != PR_ERROR)
+          {
+            /* Probe the marker in this layer even when the name is
+               present here: a sibling marker hides the same-layer
+               target (see the scan comment above), and probing only
+               on PR_ABSENT would resurrect it.  The cost is one
+               extra lookup per layer per name; correctness of the
+               merged view comes first. */
+            struct probe wp;
+            layer_probe (node_layer_dir (dir, i), whname, false, &wp);
+            if (wp.kind == PR_WHITEOUT)
+              {
+                /* Feed the merge a whiteout for NAME and stop:
+                   everything below is hidden.  Drop any object the
+                   name probe kept in this layer. */
+                if (p.kind == PR_NONDIR || p.kind == PR_DIR
+                    || p.kind == PR_DIR_OPAQUE)
+                  layer_put (&p.obj);
+                p.kind = PR_WHITEOUT;
+                p.err = 0;
+                p.obj = (struct layer_obj) { 0 };
+                memset (&p.st, 0, sizeof p.st);
+              }
+            else if (wp.kind == PR_ERROR)
+              {
+                /* Never show a partial merge past a layer that
+                   failed to answer for the marker.  Drop the name
+                   probe's object (if any) before feeding the error:
+                   merge_feed of the error releases the merge, not p. */
+                if (p.kind == PR_NONDIR || p.kind == PR_DIR
+                    || p.kind == PR_DIR_OPAQUE)
+                  layer_put (&p.obj);
+                merge_feed (&m, &wp);
+                break;
+              }
+            else if (wp.kind != PR_ABSENT)
+              layer_put (&wp.obj);   /* a non-marker entry: ignore */
+          }
+        if (!merge_feed (&m, &p))
+          break;
+      }
+  }
 
   if (m.kind == V_NEGATIVE)
     err = ENOENT;

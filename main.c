@@ -26,6 +26,7 @@
 
 #include <argp.h>
 #include <argz.h>
+#include <errno.h>
 #include <error.h>
 #include <fcntl.h>
 #include <hurd.h>
@@ -57,6 +58,8 @@ static const char doc[] =
 #define OPT_WORKDIR_PORT    0x101
 #define OPT_UPPERDIR_UNDER  0x102
 #define OPT_WORKDIR_UNDER   0x103
+#define OPT_UPPER_QUOTA     0x104
+#define OPT_WORK_QUOTA      0x105
 
 static const struct argp_option options[] =
 {
@@ -74,6 +77,10 @@ static const struct argp_option options[] =
     "Upper directory NAME under the CWDIR port (sealed store root)", 0 },
   { "workdir-under", OPT_WORKDIR_UNDER, "NAME", 0,
     "Work directory NAME under the CWDIR port", 0 },
+  { "upperdir-quota", OPT_UPPER_QUOTA, "KIB", 0,
+    "Upper tree byte quota in KiB (0 = unlimited; needs --upperdir)", 0 },
+  { "workdir-quota", OPT_WORK_QUOTA, "KIB", 0,
+    "Work tree byte quota in KiB (0 = unlimited; needs --workdir)", 0 },
   { 0 }
 };
 
@@ -81,6 +88,8 @@ static const struct argp_option options[] =
 static char *opt_lower, *opt_upper, *opt_work;
 static int opt_upper_port = -1, opt_work_port = -1;
 static char *opt_upper_under, *opt_work_under;
+static uint64_t opt_upper_quota, opt_work_quota;
+static bool opt_upper_quota_given, opt_work_quota_given;
 
 static char *lower_paths[OVL_MAX_LOWER];
 static unsigned n_lower_paths;
@@ -167,6 +176,40 @@ parse_opt (int key, char *arg, struct argp_state *state)
 	argp_failure (state, 1, 0, "--workdir-under conflicts with --workdir/--workdir-port");
       opt_work_under = arg;
       return 0;
+    case OPT_UPPER_QUOTA:
+      {
+	char *end;
+	unsigned long long v;
+	errno = 0;
+	v = strtoull (arg, &end, 10);
+	/* strtoull wraps or saturates on overflow and accepts a sign,
+	   so errno and an explicit leading-sign check are both needed;
+	   the limit check keeps the KiB-to-bytes multiply exact. */
+	if (errno || *arg == '\0' || *arg == '-' || *arg == '+'
+	    || *end != '\0' || v > (UINT64_MAX / 1024))
+	  argp_failure (state, 1, 0, "--upperdir-quota must be a KiB count");
+	if (opt_upper_quota_given)
+	  argp_failure (state, 1, 0, "--upperdir-quota given twice");
+	opt_upper_quota = v;
+	opt_upper_quota_given = true;
+      }
+      return 0;
+    case OPT_WORK_QUOTA:
+      {
+	char *end;
+	unsigned long long v;
+	errno = 0;
+	v = strtoull (arg, &end, 10);
+	/* See OPT_UPPER_QUOTA: overflow must not wrap to a small limit. */
+	if (errno || *arg == '\0' || *arg == '-' || *arg == '+'
+	    || *end != '\0' || v > (UINT64_MAX / 1024))
+	  argp_failure (state, 1, 0, "--workdir-quota must be a KiB count");
+	if (opt_work_quota_given)
+	  argp_failure (state, 1, 0, "--workdir-quota given twice");
+	opt_work_quota = v;
+	opt_work_quota_given = true;
+      }
+      return 0;
     case ARGP_KEY_ARG:
       argp_failure (state, 1, 0, "unexpected argument '%s'", arg);
       return EINVAL;
@@ -184,6 +227,10 @@ parse_opt (int key, char *arg, struct argp_state *state)
 	    || (opt_work_under && !opt_upper_under && opt_upper_port < 0 && !opt_upper))
 	  argp_failure (state, 1, 0, "--upperdir-under/--workdir-under must be given as a pair "
 			"(or not at all)");
+	if (opt_upper_quota_given && !have_upper)
+	  argp_failure (state, 1, 0, "--upperdir-quota needs an upper directory");
+	if (opt_work_quota_given && !have_work)
+	  argp_failure (state, 1, 0, "--workdir-quota needs a work directory");
       }
       return 0;
     default:
@@ -202,6 +249,18 @@ parse_opt (int key, char *arg, struct argp_state *state)
 
 static const struct argp argp = { options, parse_opt, 0, doc, 0, 0, 0 };
 
+/* Append "--NAME=VALUE" to ARGV.  */
+static error_t
+append_opt (char **argz, size_t *argz_len, const char *name, const char *value)
+{
+  char *opt;
+  if (asprintf (&opt, "--%s=%s", name, value) < 0)
+    return ENOMEM;
+  error_t err = argz_add (argz, argz_len, opt);
+  free (opt);
+  return err;
+}
+
 error_t
 netfs_append_args (char **argz, size_t *argz_len)
 {
@@ -211,16 +270,35 @@ netfs_append_args (char **argz, size_t *argz_len)
 
   for (int i = 0; !err && i < 3; i++)
     if (values[i])
-      {
-	char *opt;
-	if (asprintf (&opt, "--%s=%s", names[i], values[i]) < 0)
-	  return ENOMEM;
-	err = argz_add (argz, argz_len, opt);
-	free (opt);
-      }
-  /* By-port layers are not reproducible from argv (the port names are
-     task-local), so they are not echoed; /proc/self/cmdline of the
-     launcher carries the full spelling.  */
+      err = append_opt (argz, argz_len, names[i], values[i]);
+
+  /* The by-under spellings are reproducible: the caller also needs
+     the sealed store root as this translator's CWDIR (see
+     subhurd-overlay-mount), which fsysopts does not report.
+     The by-port spellings are deliberately not echoed: port names
+     are task-local, so printing them would invite a replay that
+     silently mounts a different upper.  /proc/self/cmdline of the
+     launcher carries the original values.  */
+  if (!err && opt_upper_under)
+    err = append_opt (argz, argz_len, "upperdir-under", opt_upper_under);
+  if (!err && opt_work_under)
+    err = append_opt (argz, argz_len, "workdir-under", opt_work_under);
+  if (!err && opt_upper_quota_given)
+    {
+      char buf[32];
+      snprintf (buf, sizeof buf, "%llu",
+		(unsigned long long) opt_upper_quota);
+      err = append_opt (argz, argz_len, "upperdir-quota", buf);
+    }
+  if (!err && opt_work_quota_given)
+    {
+      char buf[32];
+      snprintf (buf, sizeof buf, "%llu",
+		(unsigned long long) opt_work_quota);
+      err = append_opt (argz, argz_len, "workdir-quota", buf);
+    }
+  (void) opt_upper_port;
+  (void) opt_work_port;
   return err;
 }
 
@@ -374,6 +452,8 @@ main (int argc, char **argv)
 
   ovl_config.nlower = n_lower_paths;
   ovl_config.have_upper = opt_upper || opt_upper_port >= 0 || opt_upper_under;
+  ovl_config.upper_quota_kib = opt_upper_quota;
+  ovl_config.work_quota_kib = opt_work_quota;
   ovl_config.ino_shift = ino_shift_for (n_lower_paths);
 
   /* Every layer path is resolved before netfs_startup: a path through

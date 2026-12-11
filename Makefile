@@ -59,12 +59,12 @@ CROSS_READELF  ?= $(HURD_PREFIX)/bin/x86_64-gnu-readelf
 
 # The modules with no Hurd header in them.  `make check` builds them
 # with the host compiler too.
-PURE = merge.c wire.c ino.c
+PURE = merge.c wire.c ino.c quota.c quota_check.c
 TXN = txn_plan.c txn_exec.c
 SRCS = main.c node.c lookup.c readdir.c io.c copyup.c mutate.c reauth.c \
        autostart.c layer_hurd.c exec.c $(TXN) $(PURE)
 HDRS = overlayfs.h layer.h merge.h ino.h node.h open.h stats.h protid.h \
-       txn.h copyup.h reauth.h
+       txn.h copyup.h reauth.h quota.h
 STUBS = fs_S.h io_S.h ifsock_S.h fsys_reply_U.h
 OBJS = $(SRCS:.c=.o)
 
@@ -145,16 +145,16 @@ ifdef HURD
 	./check-upstream.sh "$(HURD)"
 endif
 
-tests/check: tests/check.c $(PURE) overlayfs.h layer.h merge.h ino.h
+tests/check: tests/check.c merge.c wire.c ino.c overlayfs.h layer.h merge.h ino.h quota.h
 	$(HOSTCC) -std=gnu11 -Wall -Wextra -g -O1 -D_GNU_SOURCE \
-	    -fsanitize=address,undefined -I. tests/check.c $(PURE) -o $@
+	    -fsanitize=address,undefined -I. tests/check.c merge.c wire.c ino.c quota_check.c -o $@
 
 # The planners and the executor against the in-memory layer.
 tests/crash: tests/crash.c tests/layer_model.c tests/layer_model.h $(TXN) \
-	     merge.c txn.h overlayfs.h layer.h merge.h
+	     merge.c quota.c quota_check.c txn.h overlayfs.h layer.h merge.h quota.h
 	$(HOSTCC) -std=gnu11 -Wall -Wextra -g -O2 -D_GNU_SOURCE \
 	    -fsanitize=undefined -fno-sanitize-recover=undefined -I. \
-	    tests/crash.c tests/layer_model.c $(TXN) merge.c -o $@
+	    tests/crash.c tests/layer_model.c $(TXN) merge.c quota.c quota_check.c -o $@
 
 clean:
 	rm -f $(OBJS) $(STUBS) overlayfs overlayfs.static overlayfs.stats \

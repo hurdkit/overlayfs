@@ -20,6 +20,7 @@
 
 #include "../ino.h"
 #include "../merge.h"
+#include "../quota.h"
 
 #include <dirent.h>
 #include <stdio.h>
@@ -162,6 +163,47 @@ test_merge (void)
   CHECK (!merge_name_reserved (OVL_OPAQUE_NAME "x",
 			       strlen (OVL_OPAQUE_NAME) + 1),
 	 "a longer name is reserved");
+
+  /* OCI ".wh.<target>" whiteouts: the name test only. */
+  {
+    size_t tl;
+    const char *t;
+    t = merge_wh_target (".wh.foo", 7, &tl);
+    CHECK (t && tl == 3 && memcmp (t, "foo", 3) == 0, ".wh.foo target");
+    CHECK (merge_wh_target (".wh.", 4, &tl) == NULL,
+	   "empty target is a whiteout");
+    CHECK (merge_wh_target (OVL_OPAQUE_NAME, strlen (OVL_OPAQUE_NAME),
+			    &tl) == NULL,
+	   "opaque marker is a .wh. whiteout");
+    CHECK (merge_wh_target ("foo", 3, &tl) == NULL,
+	   "plain name is a whiteout");
+    CHECK (merge_wh_target (".wh", 3, &tl) == NULL,
+	   "short name is a whiteout");
+    t = merge_wh_target (".wh..wh..opq" "x",
+			 strlen (OVL_OPAQUE_NAME) + 1, &tl);
+    CHECK (t && tl == strlen (OVL_OPAQUE_NAME) + 1 - 4,
+	   "longer marker name target");
+    t = merge_wh_target (".wh..wh..opq", strlen (OVL_OPAQUE_NAME) - 1,
+			 &tl);
+    CHECK (t && tl == strlen (OVL_OPAQUE_NAME) - 1 - 4,
+	   "marker minus last char target");
+    CHECK (merge_wh_target (".wh./x", 6, &tl) != NULL,
+	   "slash in target is not a whiteout");
+  }
+
+  /* Quota boundaries: pure check, including the exact-fit and
+     over-limit edges and the unlimited sentinel. */
+  CHECK (quota_check (0, 0, 0) == 0, "quota: unlimited empty");
+  CHECK (quota_check (1ULL << 60, 1ULL << 60, 0) == 0,
+	 "quota: unlimited huge");
+  CHECK (quota_check (0, 1024, 1) == 0, "quota: exactly at limit");
+  CHECK (quota_check (0, 1025, 1) == EDQUOT, "quota: one past limit");
+  CHECK (quota_check (1024, 0, 1) == 0, "quota: full, no growth");
+  CHECK (quota_check (1024, 1, 1) == EDQUOT, "quota: full, grows");
+  CHECK (quota_check (2048, 0, 1) == EDQUOT, "quota: already over");
+  CHECK (quota_check (0, 1048576, 1024) == 0, "quota: 1MiB fits 1024KiB");
+  CHECK (quota_check (0, 1048577, 1024) == EDQUOT,
+	 "quota: 1MiB+1 over 1024KiB");
 }
 
 static struct layer_dirent

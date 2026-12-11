@@ -31,6 +31,19 @@ merge_name_reserved (const char *name, size_t len)
     && memcmp (name, OVL_OPAQUE_NAME, len) == 0;
 }
 
+const char *
+merge_wh_target (const char *name, size_t len, size_t *tlen)
+{
+  /* ".wh." is four bytes; the target must be non-empty, and the
+     opaque marker (".wh..wh..opq", whose target would be
+     ".wh..opq") is claimed by merge_name_reserved, not here.  */
+  if (len <= 4 || memcmp (name, ".wh.", 4) != 0
+      || merge_name_reserved (name, len))
+    return NULL;
+  *tlen = len - 4;
+  return name + 4;
+}
+
 void
 merge_init (struct merge *m)
 {

@@ -162,6 +162,13 @@ For each name the translator asks the layers from the top down.
   layer holds something else under that name.
 - A **whiteout** is a character device with device number 0:0, the form
   Linux writes. It makes the name absent and hides everything below.
+  An OCI `.wh.<name>` entry is also a whiteout of `<name>`, by name
+  alone: it hides `<name>` in the layers below the one holding the
+  marker (a marker in a lower layer never hides a name a higher
+  layer holds), the file behind it is never shown, and a directory
+  of that name is ordinary. A `.wh.<name>` in the upper directory
+  is converted to a character-device whiteout the first time a
+  write passes its checks over that slot.
 - An **opaque directory** is a directory that holds an entry named
   `.wh..wh..opq`. Directories below it are not merged into it.
 

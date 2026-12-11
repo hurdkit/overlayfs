@@ -54,6 +54,12 @@ struct mslot
   struct node *child;         /* the live node of the visible object, with
 				 a reference, or NULL */
   char *path;                 /* DIR below the upper root, for a guard */
+  /* An OCI ".wh.<name>" marker in upper stands in for this slot's
+     whiteout (see mslot_open).  Converted to a chrdev whiteout by
+     mslot_convert only once the operation will plan over the slot,
+     so a refused operation changes no layer. */
+  bool marker_in_upper;
+  char marker_name[OVL_NAME_MAX + 1];
 };
 
 static void
@@ -91,9 +97,16 @@ name_take (const char *in, struct cname *out)
     return EINVAL;
   if (len > OVL_NAME_MAX)
     return ENAMETOOLONG;
-  /* The marker's name is the overlay's own.  */
+  /* The marker's name is the overlay's own, and so is any OCI
+     whiteout name: creating ".wh.<target>" would silently whiteout
+     <target> in every layer below.  */
   if (merge_name_reserved (in, len))
     return EPERM;
+  {
+    size_t tl;
+    if (merge_wh_target (in, len, &tl))
+      return EPERM;
+  }
   memcpy (out->s, in, len);
   out->s[len] = '\0';
   return 0;
@@ -118,12 +131,104 @@ mslot_open (struct mut *m, struct node *dir, const char *name,
   free (layers);
   if (err)
     return err;
+
+  /* An OCI ".wh.<name>" marker in upper is read as a whiteout, but
+     the planners assume a whiteout slot holds a chrdev whiteout in
+     upper (LINK_REPLACE over it, LINK_EXCL, rename-over rules).
+     Convert it here, only when the operation will actually plan
+     over this slot as a whiteout: the discriminator is whether
+     the planner for the caller's operation treats US_WHITEOUT as
+     "a whiteout to replace/unlink/link over" (create/link/mkdir/
+     rename-over/unlink-over) versus merely "not visible" (a
+     lookup-only or refused operation must change no layer).  The
+     conversion is therefore requested by the caller via
+     CONVERT_OK, set only after the operation's checks that can
+     refuse without planning have passed (see one_slot and
+     netfs_attempt_rename).  Until then this function only probes. */
+  if (ms->s.upper == US_WHITEOUT)
+    {
+      struct upper_obj *updir = node_upper (dir);
+      if (updir)
+        {
+          char whname[OVL_NAME_MAX + 1];
+          size_t len = strlen (name);
+          if (len + 4 <= OVL_NAME_MAX)
+            {
+              struct probe wp;
+              memcpy (whname, ".wh.", 4);
+              memcpy (whname + 4, name, len);
+              whname[len + 4] = '\0';
+              layer_probe (&updir->o, whname, false, &wp);
+              /* Only the marker form needs conversion; a real
+                 chrdev whiteout at NAME probes PR_ABSENT here. */
+              if (wp.kind == PR_WHITEOUT)
+                {
+                  /* len+4 <= OVL_NAME_MAX was checked above, so
+                     the full marker name fits. */
+                  ms->marker_in_upper = true;
+                  memcpy (ms->marker_name, whname, len + 5);
+                }
+              else if (wp.kind == PR_ERROR)
+                {
+                  slot_release (&ms->s);
+                  return wp.err;
+                }
+              else if (wp.kind != PR_ABSENT)
+                layer_put (&wp.obj);
+            }
+        }
+    }
   ms->dir = dir;
   ms->name = name;
   if (ms->s.visible != V_NEGATIVE)
     ms->child = node_find_child (m, dir, name, ms->s.top_is_upper,
 				 &ms->s.st);
   return 0;
+}
+
+/* Convert MS's upper OCI marker to a chrdev whiteout at NAME.
+   Called only after the operation's refusing checks have passed
+   and it is about to plan/run over this slot (see one_slot,
+   netfs_attempt_rename), so a refused call changes no layer.
+   The slot result is unchanged.  Caller holds mut_lock.
+
+   Order matters: link the whiteout at NAME first, then unlink
+   the marker.  The reverse leaves a window where neither name
+   exists and the lower file resurrects.  LINK_REPLACE over NAME
+   is safe here (NAME is absent by slot_probe, or holds the
+   chrdev whiteout slot_probe already classified): it cannot
+   displace a visible file.  If the unlink then fails, the slot
+   holds both names: the whiteout wins in lookup (upper name
+   probes PR_WHITEOUT before the marker is consulted), and the
+   leftover marker is reported rather than hidden. */
+static error_t
+mslot_convert (struct mut *m, struct mslot *ms)
+{
+  struct upper_obj *updir;
+  error_t err;
+
+  if (!ms->marker_in_upper)
+    return 0;
+  updir = node_upper (ms->dir);
+  if (!updir)
+    return 0;
+  err = txn_link_whiteout (m, &ovl_env, updir, ms->name, LINK_REPLACE);
+  if (err == EISDIR)
+    err = EIO;
+  if (err)
+    return err;
+  err = layer_unlink (m, updir, ms->marker_name);
+  if (!err)
+    {
+      ms->marker_in_upper = false;
+      /* The slot still describes the marker form; production plans
+	 must now take the chrdev-whiteout forms.  Without this the
+	 plan tries to unlink the marker again (ENOENT -> ESTALE)
+	 after conversion already removed it. */
+      ms->s.marker_whiteout = false;
+      ms->s.marker_hidden_file = false;
+    }
+  return err;
 }
 
 static error_t
@@ -454,7 +559,30 @@ one_slot (enum one_op op, struct iouser *user, struct node *dir,
   if (err || nothing)
     goto out;
 
-  err = copyup_ensure_dir (m, dir);
+  /* Checks have passed and the operation will run over this slot:
+     an upper OCI marker, if any, becomes a chrdev whiteout now, so
+     the plan below sees the whiteout it assumes.  A refused call
+     above changed no layer.  No quota charge here: a fresh create
+     starts empty (growth charged by write/truncate as data lands),
+     a link adds only a name to an already-upper file, and dir
+     copy-ups charge themselves in copyup_one_dir. */
+  bool was_marker = ms.s.marker_whiteout;
+  err = mslot_convert (m, &ms);
+  if (!err && was_marker)
+    {
+      /* The plan was built for the marker form; rebuild it for the
+	 chrdev whiteout conversion just made (see mslot_convert). */
+      switch (op)
+	{
+	case ONE_UNLINK: err = plan_unlink (&ms.s, &plan); break;
+	case ONE_RMDIR: err = plan_rmdir (&ms.s, &plan); break;
+	case ONE_MKDIR: err = plan_mkdir (&ms.s, &plan); break;
+	case ONE_CREATE: err = plan_create (&ms.s, false, false, &plan); break;
+	case ONE_LINK: err = plan_create (&ms.s, true, replace, &plan); break;
+	}
+    }
+  if (!err)
+    err = copyup_ensure_dir (m, dir);
   if (!err && plan_has_guard (&plan))
     err = mslot_path (m, &ms);
   if (err)
@@ -759,7 +887,23 @@ netfs_attempt_rename (struct iouser *user, struct node *fromdir,
   if (err || nothing)
     goto out;
 
-  err = copyup_ensure_dir (m, fromdir);
+  /* Checks have passed: convert any upper OCI marker on the
+     target slot before the plan runs (see one_slot).  The source
+     slot needs no conversion: a visible source has no marker in
+     upper (slot_probe would have made it a whiteout), and an
+     invisible source was refused above. */
+  bool was_marker_to = to.s.marker_whiteout;
+  err = mslot_convert (m, &to);
+  if (!err && was_marker_to)
+    {
+      /* Rebuild the rename plan for the converted target (see
+	 one_slot).  Dir facts for the target were gathered before
+	 conversion; the converted slot is still V_NEGATIVE, so they
+	 still hold. */
+      err = plan_rename (&from.s, &to.s, excl, &plan);
+    }
+  if (!err)
+    err = copyup_ensure_dir (m, fromdir);
   if (!err)
     err = copyup_ensure_dir (m, todir);
   if (!err && plan_has_guard (&plan))

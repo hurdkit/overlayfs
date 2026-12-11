@@ -19,6 +19,7 @@
    Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111, USA. */
 
 #include "copyup.h"
+#include "quota.h"
 #include "open.h"
 #include "fs_S.h"
 #include "ifsock_S.h"
@@ -329,6 +330,30 @@ set_size (struct iouser *cred, struct node *np, loff_t size)
     err = np->nn->ifmt == S_IFDIR ? EISDIR : EINVAL;
   if (!err)
     err = copyup_ensure (np, size == 0 ? COPYUP_NO_DATA : COPYUP_DATA);
+  /* Growing by truncate allocates once the file is in upper.
+     The charge is the allocated-block growth, not the apparent
+     size growth: a copied-up file may already own blocks the
+     quota walk counts, and a sparse truncate allocates none.
+     Charge under mut_lock (copyup_ensure may have dropped it).
+     Shrinking never charges. */
+  if (!err && size > 0 && size > (loff_t) np->nn_stat.st_size
+      && node_upper (np))
+    {
+      struct mut *m = mut_enter (np);
+      struct ovl_stat ust;
+      uint64_t add = 0;
+      error_t qerr = layer_stat (&node_upper (np)->o, &ust);
+      if (!qerr)
+	{
+	  uint64_t want_blocks = ((uint64_t) size + 511) / 512;
+	  if (want_blocks > ust.blocks)
+	    add = (want_blocks - ust.blocks) * 512u;
+	  qerr = quota_grow_upper (add);
+	}
+      mut_exit (m, np);
+      if (qerr)
+	err = qerr;
+    }
   if (!err)
     err = node_io (np, O_WRITE, &io);
   if (!err)
@@ -465,6 +490,32 @@ netfs_attempt_write (struct iouser *cred, struct node *np, loff_t offset,
     err = np->nn->ifmt == S_IFDIR ? EISDIR : EINVAL;
   if (!err)
     err = copyup_ensure (np, COPYUP_DATA);
+  /* A write past the current size allocates: charge the
+     allocated-block growth before it lands, under mut_lock
+     (copyup_ensure may have dropped it).  The walk already counts
+     blocks this file owns (a just-copied-up file's data is in
+     upper), so charging the apparent-size delta would double-
+     count; net new blocks only.  Writes inside the current size
+     are free. */
+  if (!err && offset + (loff_t) *len > np->nn_stat.st_size
+      && node_upper (np))
+    {
+      struct mut *m = mut_enter (np);
+      struct ovl_stat ust;
+      uint64_t add = 0;
+      error_t qerr = layer_stat (&node_upper (np)->o, &ust);
+      if (!qerr)
+	{
+	  uint64_t want_blocks =
+	    ((uint64_t) (offset + (loff_t) *len) + 511) / 512;
+	  if (want_blocks > ust.blocks)
+	    add = (want_blocks - ust.blocks) * 512u;
+	  qerr = quota_grow_upper (add);
+	}
+      mut_exit (m, np);
+      if (qerr)
+	err = qerr;
+    }
   if (!err)
     err = node_io (np, O_WRITE, &io);
   if (!err)

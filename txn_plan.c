@@ -125,6 +125,20 @@ add_obj (struct plan *p, enum step_op op, enum step_ref obj,
   add (p, op, after)->obj = obj;
 }
 
+/* A marker-whiteout slot holds no entry at the name: the first step
+   that mutates the slot must remove the ".wh.<name>" marker inside
+   the same guard window, before anything is linked at the name, or
+   the lower object resurrects.  DIR/NAME say which slot.  AFTER
+   says what a crash right after this step leaves: SV_WINDOW when
+   the unlink is still inside the window (recovery finishes it),
+   SV_NEW when it runs after the commit. */
+static void
+add_marker_unlink (struct plan *p, enum step_ref dir, enum step_name name,
+		   enum step_view after)
+{
+  add_dir_name (p, ST_UNLINK_MARKER, dir, name, after);
+}
+
 /* With a rename under way recovery may finish it, from the moment the
    record is published.  */
 static void
@@ -228,6 +242,49 @@ plan_create (const struct slot *s, bool have_object, bool replace,
       add (p, ST_MKFILE, SV_OLD);
       add_obj (p, ST_SET_ATTRS, R_TMP0, SV_OLD);
     }
+  if (s->marker_whiteout)
+    {
+      /* Over a marker whiteout there is no entry at the name for
+	 the link to replace, and the sibling marker would keep
+	 hiding the new file.  Unlinking the marker alone would
+	 resurrect the lower object, so the unlink and the link run
+	 inside a guard (as mkdir over a whiteout does): a crash
+	 between them leaves the slot absent under the record, and
+	 recovery links the whiteout back.  The link is the commit.
+	 Production converts the marker first, so this form is inert
+	 there. */
+      add_guard (p, GUARD_SRC);
+      if (s->marker_hidden_file)
+	{
+	  /* The hidden file must go before the marker (above the
+	     recovery problem in reverse: once the marker is gone
+	     recovery cannot tell it from a landed new file).  The
+	     whiteout link replaces it in one rewrite; the marker
+	     unlink then leaves the slot absent only until the new
+	     link, still under the record.  The replace cannot be
+	     undone (the hidden file is gone), so it is the
+	     irreversible step, as in plan_rename_file. */
+	  add_link (p, R_SRC_DIR, N_SRC, R_WHITEOUT, LINK_REPLACE,
+		    SV_WINDOW);
+	  p->irreversible = p->nsteps - 1;
+	  /* Sync the replacement before the marker goes: a machine
+	     crash must not be able to keep the marker unlink and lose
+	     the whiteout link alone, resurrecting the hidden file
+	     under the guard (recovery would read it as a landed new
+	     file). */
+	  add_dir_name (p, ST_SYNC, R_SRC_DIR, N_NONE, SV_WINDOW);
+	  add_marker_unlink (p, R_SRC_DIR, N_SRC, SV_WINDOW);
+	  add_dir_name (p, ST_UNLINK, R_SRC_DIR, N_SRC, SV_WINDOW);
+	  add_dir_name (p, ST_SYNC, R_SRC_DIR, N_NONE, SV_WINDOW);
+	}
+      else
+	add_marker_unlink (p, R_SRC_DIR, N_SRC, SV_WINDOW);
+      add_link (p, R_SRC_DIR, N_SRC, obj, LINK_EXCL, SV_NEW);
+      add_commit (p);
+      add_dir_name (p, ST_SYNC, R_SRC_DIR, N_NONE, SV_NEW);
+      add (p, ST_GUARD_CLEAR, SV_NEW);
+      return plan_check (p);
+    }
   /* Over a whiteout, or over the file being replaced, the new object
      takes the slot in one directory rewrite.  */
   add_link (p, R_SRC_DIR, N_SRC, obj,
@@ -256,11 +313,33 @@ plan_mkdir (const struct slot *s, struct plan *p)
   /* Over a whiteout.  The directory is opaque, and that is durable,
      before it has a name in upper: what the whiteout hid stays hidden.
      A directory cannot be renamed over a whiteout, so the whiteout goes
-     first, inside a guard.  */
+     first, inside a guard.  A marker whiteout has no entry at the
+     name to unlink: the marker goes instead, in the same window. */
   add_obj (p, ST_SET_OPAQUE, R_TMP0, SV_OLD);
   add_obj (p, ST_SYNC, R_TMP0, SV_OLD);
   add_guard (p, GUARD_SRC);
-  add_dir_name (p, ST_UNLINK, R_SRC_DIR, N_SRC, SV_WINDOW);
+  if (s->marker_whiteout)
+    {
+      /* Hidden file first (see plan_create): replace it with the
+	 whiteout (irreversible), unlink the marker, then unlink
+	 the whiteout and rename over the empty slot, all inside
+	 the guard window. */
+      if (s->marker_hidden_file)
+	{
+	  add_link (p, R_SRC_DIR, N_SRC, R_WHITEOUT, LINK_REPLACE,
+		    SV_WINDOW);
+	  p->irreversible = p->nsteps - 1;
+	  add_dir_name (p, ST_SYNC, R_SRC_DIR, N_NONE, SV_WINDOW);
+	}
+      add_marker_unlink (p, R_SRC_DIR, N_SRC, SV_WINDOW);
+      if (s->marker_hidden_file)
+	{
+	  add_dir_name (p, ST_UNLINK, R_SRC_DIR, N_SRC, SV_WINDOW);
+	  add_dir_name (p, ST_SYNC, R_SRC_DIR, N_NONE, SV_WINDOW);
+	}
+    }
+  else
+    add_dir_name (p, ST_UNLINK, R_SRC_DIR, N_SRC, SV_WINDOW);
   add_rename (p, R_STAGING, N_TMP0, R_SRC_DIR, N_SRC, true, SV_NEW);
   add_commit (p);
   add_dir_name (p, ST_SYNC, R_STAGING, N_NONE, SV_NEW);
@@ -314,12 +393,44 @@ plan_rename_file (const struct slot *src, const struct slot *dst,
   if (dst->visible == V_DIR)
     return EISDIR;
 
-  if (!src->lower_positive)
+  if (!src->lower_positive && !dst->marker_whiteout)
     {
       add_rename (p, R_SRC_DIR, N_SRC, R_DST_DIR, N_DST, dst_empty_slot,
 		  SV_NEW);
       add_commit (p);
       return 0;
+    }
+
+  if (!src->lower_positive)
+    {
+      /* Plain rename (no source whiteout needed), but the target
+	 marker would keep hiding the renamed file, and a rename
+	 cannot land over the hidden same-layer file the marker may
+	 cover.  Guarded form: replace any hidden file with the
+	 whiteout, sync, unlink the marker and the whiteout, then
+	 rename, all under the record.  Production converts the
+	 marker first, so this form is inert there. */
+      add_guard (p, GUARD_RENAME | GUARD_DST);
+      if (dst->marker_hidden_file)
+	{
+	  add_link (p, R_DST_DIR, N_DST, R_WHITEOUT, LINK_REPLACE,
+		    SV_WINDOW);
+	  p->irreversible = p->nsteps - 1;
+	  add_dir_name (p, ST_SYNC, R_DST_DIR, N_NONE, SV_WINDOW);
+	}
+      add_marker_unlink (p, R_DST_DIR, N_DST, SV_WINDOW);
+      add_dir_name (p, ST_SYNC, R_DST_DIR, N_NONE, SV_WINDOW);
+      if (dst->marker_hidden_file)
+	{
+	  add_dir_name (p, ST_UNLINK, R_DST_DIR, N_DST, SV_WINDOW);
+	  add_dir_name (p, ST_SYNC, R_DST_DIR, N_NONE, SV_WINDOW);
+	}
+      add_rename (p, R_SRC_DIR, N_SRC, R_DST_DIR, N_DST, true, SV_NEW);
+      add_commit (p);
+      add_dir_name (p, ST_SYNC, R_SRC_DIR, N_NONE, SV_NEW);
+      add_dir_name (p, ST_SYNC, R_DST_DIR, N_NONE, SV_NEW);
+      add (p, ST_GUARD_CLEAR, SV_NEW);
+      return plan_check (p);
     }
 
   /* The source name exists below, so it needs a whiteout.  A rename
@@ -329,16 +440,33 @@ plan_rename_file (const struct slot *src, const struct slot *dst,
      data.  The guard says a rename is under way, so that a crash there
      ends in the new view and not with both names.  The first link is
      synced before the source name goes, or a machine crash could keep
-     the whiteout and lose the only name of the file.  */
+     the whiteout and lose the only name of the file.  A marker
+     whiteout at the target has no entry at the name: LINK_REPLACE
+     lands the new name there, and the marker is unlinked in the
+     same window or it would keep hiding the name just linked. */
   add_guard (p, GUARD_RENAME);
   add_link (p, R_DST_DIR, N_DST, R_SRC_OBJ,
 	    dst_empty_slot ? LINK_EXCL : LINK_REPLACE, SV_WINDOW);
   if (!dst_empty_slot)
     p->irreversible = p->nsteps - 1;
   add_dir_name (p, ST_SYNC, R_DST_DIR, N_NONE, SV_WINDOW);
+  if (dst->marker_whiteout)
+    {
+      /* Before the commit, still under the record: the target link
+	 above already named the file (replacing any hidden same-layer
+	 file), so unlinking the marker cannot resurrect the lower
+	 target.  A crash here leaves the file under both names with
+	 the marker gone, and recovery's both-names rule finishes the
+	 rename.  After the commit instead, an interrupted recovery
+	 could clear the marker and finish while a later crash still
+	 held the pre-commit state, resurrecting the target. */
+      add_marker_unlink (p, R_DST_DIR, N_DST, SV_WINDOW);
+      add_dir_name (p, ST_SYNC, R_DST_DIR, N_NONE, SV_WINDOW);
+    }
   add_link (p, R_SRC_DIR, N_SRC, R_WHITEOUT, LINK_REPLACE, SV_NEW);
   add_commit (p);
   add_dir_name (p, ST_SYNC, R_SRC_DIR, N_NONE, SV_NEW);
+  add_dir_name (p, ST_SYNC, R_DST_DIR, N_NONE, SV_NEW);
   add (p, ST_GUARD_CLEAR, SV_NEW);
   return plan_check (p);
 }
@@ -387,7 +515,28 @@ plan_rename_dir (const struct slot *src, const struct slot *dst,
   if (guard)
     add_guard (p, guard);
 
-  if (unlink_dst)
+  if (unlink_dst && dst->marker_whiteout)
+    {
+      /* No visible entry at the name for the rename to refuse once
+	 the hidden same-layer file is replaced by the whiteout and
+	 the marker unlinked, all inside the guard window (see
+	 plan_mkdir). */
+      if (dst->marker_hidden_file)
+	{
+	  add_link (p, R_DST_DIR, N_DST, R_WHITEOUT, LINK_REPLACE,
+		    SV_WINDOW);
+	  p->irreversible = p->nsteps - 1;
+	  add_dir_name (p, ST_SYNC, R_DST_DIR, N_NONE, SV_WINDOW);
+	}
+      add_marker_unlink (p, R_DST_DIR, N_DST, SV_WINDOW);
+      add_dir_name (p, ST_SYNC, R_DST_DIR, N_NONE, SV_WINDOW);
+      if (dst->marker_hidden_file)
+	{
+	  add_dir_name (p, ST_UNLINK, R_DST_DIR, N_DST, SV_WINDOW);
+	  add_dir_name (p, ST_SYNC, R_DST_DIR, N_NONE, SV_WINDOW);
+	}
+    }
+  else if (unlink_dst)
     add_dir_name (p, ST_UNLINK, R_DST_DIR, N_DST, SV_WINDOW);
   else if (move_dst_out)
     add_rename (p, R_DST_DIR, N_DST, R_STAGING, N_TMP1, true, SV_WINDOW);
@@ -426,9 +575,22 @@ plan_rename (const struct slot *src, const struct slot *dst, bool excl,
 }
 
 enum guard_action
-recover_decide (bool dir_exists, enum upper_slot slot)
+recover_decide (bool dir_exists, enum upper_slot slot, bool marker_hidden)
 {
-  return dir_exists && slot == US_ABSENT ? GA_LINK_WHITEOUT : GA_NOTHING;
+  if (!dir_exists)
+    return GA_NOTHING;
+  if (slot == US_ABSENT)
+    return GA_LINK_WHITEOUT;
+  /* A hidden same-layer file under a marker: the slot probes as
+     its upper file, but the guarded operation meant to clear it.
+     Unlink then whiteout.  A chrdev whiteout beside the marker
+     (a crashed conversion pair) probes US_WHITEOUT and needs the
+     unlink too, or the exclusive link below fails EEXIST.
+     Production conversion replaces the file with the whiteout in
+     one link, so the file form never arises there. */
+  if (marker_hidden && (slot == US_NONDIR || slot == US_WHITEOUT))
+    return GA_UNLINK_HIDDEN;
+  return GA_NOTHING;
 }
 
 /* ---- the guard record ----

@@ -150,6 +150,13 @@ void layer_put (struct layer_obj *obj);      /* drop one; zeroes *obj */
 void layer_probe (const struct layer_obj *dir, const char *name,
 		  bool want_opaque, struct probe *out);
 
+/* layer_probe without the OCI ".wh.<name>" classification: a
+   non-directory entry under a marker name classifies by its type
+   alone.  Recovery uses it to see the raw slot (a same-layer file
+   hidden by its marker is otherwise invisible as PR_WHITEOUT). */
+void layer_probe_raw (const struct layer_obj *dir, const char *name,
+		      bool want_opaque, struct probe *out);
+
 error_t layer_stat (const struct layer_obj *obj, struct ovl_stat *st);
 
 /* The directory that ".." names in directory DIR.  */

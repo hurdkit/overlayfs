@@ -31,6 +31,11 @@
    creatable.  */
 bool merge_name_reserved (const char *name, size_t len);
 
+/* The target of an OCI whiteout entry ".wh.<target>" in NAME (len
+   bytes), or NULL when NAME is not one.  The empty target (".wh.")
+   and the opaque marker itself are not whiteouts by this test.  */
+const char *merge_wh_target (const char *name, size_t len, size_t *tlen);
+
 /* ---- Resolving one name across layers ---- */
 
 enum verdict_kind

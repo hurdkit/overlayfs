@@ -242,6 +242,12 @@ struct ovl_config
   unsigned ino_shift;         /* bits used for the layer tag, see ino.h */
   unsigned namelen;           /* statfs f_namelen: the largest of the
 				 layers', as Linux reports it */
+  /* Per-mount byte quotas (--upperdir-quota / --workdir-quota in
+     KiB; 0 = unlimited).  Accounting counts allocated blocks
+     (st_blocks*512), re-walked under mut_lock; growth past the
+     limit fails EDQUOT.  See quota.c. */
+  uint64_t upper_quota_kib;
+  uint64_t work_quota_kib;
 };
 extern struct ovl_config ovl_config;
 

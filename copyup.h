@@ -36,6 +36,13 @@ extern struct txn_env ovl_env;
    that passed the self-test, and no undo has failed.  */
 error_t copyup_writable (void);
 
+/* EDQUOT when growing the upper (or work) tree by ADD bytes would
+   exceed its quota.  Re-walks the tree under the caller's
+   mut_lock; see quota.c.  The *_upper/_work wrappers read the
+   limits from ovl_config. */
+error_t quota_grow_upper (uint64_t add_bytes);
+error_t quota_grow_work (uint64_t add_bytes);
+
 enum copyup_data { COPYUP_DATA, COPYUP_NO_DATA /* O_TRUNC */ };
 
 /* Make sure NP has an upper object.  Idempotent: returns 0 at once if

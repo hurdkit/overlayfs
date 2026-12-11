@@ -171,6 +171,23 @@ struct slot
      plan_rename: the merged listing is empty, and the upper directory
      holds no entry at all (no whiteout, no marker).  */
   bool dir_empty, upper_bare;
+
+  /* The US_WHITEOUT came from an OCI ".wh.<name>" marker in upper,
+     not from a chrdev whiteout at NAME: upper holds no visible
+     entry at NAME (a same-layer file hidden by the marker may
+     still sit there; plans that clear the slot unlink it too,
+     since a removed marker would resurrect it).  The first step
+     mutating the slot unlinks the marker instead of acting at
+     NAME (see ST_UNLINK_MARKER); mutate.c converts the marker to
+     a chrdev whiteout before running a plan, so production plans
+     never see this set and the step stays inert there. */
+  bool marker_whiteout;
+  /* Something occupies NAME in upper under the marker: a same-layer
+     file, or the chrdev whiteout a crashed conversion left beside
+     the marker.  Plans that clear the slot must replace it before
+     unlinking the marker (see plan_create).  Production conversion
+     links the whiteout over it with LINK_REPLACE. */
+  bool marker_hidden_file;
 };
 
 /* Probe NAME in the directory made of LAYERS, top first.  HAVE_UPPER
@@ -212,6 +229,8 @@ enum step_op
 				 moved to another parent                  */
   ST_PURGE_WORK,              /* empty and remove staging/.name: deletes
 				 only whiteouts and the marker            */
+  ST_UNLINK_MARKER,           /* unlink ".wh.<name>" (N_SRC or N_DST) in
+				 .dir: the marker-whiteout slot form */
 };
 
 /* The merged view a crash right after this step leaves, once the next
@@ -367,11 +386,24 @@ error_t txn_run (struct mut *m, struct txn_env *env, const struct plan *p,
 		 unsigned first, unsigned end, struct txn_args *args,
 		 bool *committed);
 
+/* Link the shared chrdev whiteout inode at DIR/NAME in upper.
+   Used by mutate.c to convert an OCI ".wh.<name>" marker in upper
+   to a real whiteout before planning over its slot.  Caller holds
+   mut_lock (M carries the proof). */
+error_t txn_link_whiteout (struct mut *m, struct txn_env *env,
+			   struct upper_obj *dir, const char *name,
+			   enum link_mode mode);
+
 /* ---- Mount ---- */
 
-/* What recovery does for one guarded slot.  Pure.  */
-enum guard_action { GA_NOTHING, GA_LINK_WHITEOUT };
-enum guard_action recover_decide (bool dir_exists, enum upper_slot slot);
+/* What recovery does for one guarded slot.  Pure.  MARKER_HIDDEN
+   says a same-layer file sits hidden under an OCI marker (or under
+   a chrdev whiteout plus marker pair) at the slot: recovery must
+   remove it before linking the whiteout, or the exclusive link
+   fails and the hidden file resurrects. */
+enum guard_action { GA_NOTHING, GA_LINK_WHITEOUT, GA_UNLINK_HIDDEN };
+enum guard_action recover_decide (bool dir_exists, enum upper_slot slot,
+				  bool marker_hidden);
 
 /* The guard record.  Pure; the parser treats the bytes as hostile.
    FLAGS with GUARD_RENAME has two slots, source then target; without

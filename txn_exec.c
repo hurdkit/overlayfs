@@ -23,6 +23,7 @@
    in-memory layer.  */
 
 #include "txn.h"
+#include "quota.h"
 
 #include <fcntl.h>
 #include <stdio.h>
@@ -79,17 +80,112 @@ slot_probe (const struct layer_obj *layers, unsigned n, bool have_upper,
   memset (s, 0, sizeof *s);
   if (!low)
     return ENOMEM;
-  if (have_upper)
-    layer_probe (&layers[0], name, n > 1, &up);
 
-  merge_init (low);
-  for (unsigned i = have_upper ? 1 : 0; i < n; i++)
-    {
-      struct probe p;
-      layer_probe (&layers[i], name, i + 1 < n, &p);
-      if (!merge_feed (low, &p))
-	break;
-    }
+  /* Integrated top-down scan over NAME and its OCI marker
+     ".wh.<name>", as in lookup.c: each layer answers for both
+     names, and the first layer that answers for either decides.
+     A marker in layer k whiteouts NAME only below k, so a marker
+     in a lower layer never hides a name a higher layer holds.
+     A NAME that is itself a marker needs no second name:
+     layer_probe already classifies it as a whiteout.
+     Upper is handled by the same scan (layer 0 when HAVE_UPPER),
+     so UP below is just the layer-0 probe of the scan. */
+  {
+    char whname[OVL_NAME_MAX + 1];
+    bool want_wh = false;
+    size_t len = strlen (name), tlen;
+    if (!merge_wh_target (name, len, &tlen) && len + 4 <= OVL_NAME_MAX)
+      {
+        memcpy (whname, ".wh.", 4);
+        memcpy (whname + 4, name, len);
+        whname[len + 4] = '\0';
+        want_wh = true;
+      }
+    merge_init (low);
+    /* When there is no upper, layers[0] is the top lower and the
+       scan over lowers is the merge itself.  When there is an
+       upper, probe it separately into UP (as before) and scan the
+       lowers into LOW.  Within one layer a sibling marker wins
+       over the name (as readdir hides it, and as lookup.c now
+       does): probe the marker in every layer regardless of the
+       name's presence there.  Across layers the first layer that
+       answers for either name decides, so a name in upper still
+       wins over a marker in a lower, and a name in a higher lower
+       still merges past a marker in a still lower one. */
+    if (have_upper)
+      {
+        layer_probe (&layers[0], name, n > 1, &up);
+        if (want_wh && up.kind != PR_ERROR)
+          {
+            struct probe wp;
+            layer_probe (&layers[0], whname, false, &wp);
+            if (wp.kind == PR_ERROR)
+              {
+                if (up.kind == PR_NONDIR || up.kind == PR_DIR
+                    || up.kind == PR_DIR_OPAQUE)
+                  layer_put (&up.obj);
+                free (low);
+                return wp.err;
+              }
+            if (wp.kind == PR_WHITEOUT)
+              {
+                s->marker_hidden_file = up.kind == PR_NONDIR
+                  || up.kind == PR_DIR || up.kind == PR_DIR_OPAQUE
+                  || up.kind == PR_WHITEOUT;
+                if (up.kind == PR_NONDIR || up.kind == PR_DIR
+                    || up.kind == PR_DIR_OPAQUE)
+                  layer_put (&up.obj);
+                s->visible = V_NEGATIVE;
+                s->upper = US_WHITEOUT;
+                s->lower_positive = true;
+                s->parent_merged = n > 1;
+                s->st = up.st;
+                s->marker_whiteout = true;
+                /* No objects are kept: the slot is a whiteout. */
+                free (low);
+                return 0;
+              }
+            if (wp.kind != PR_ABSENT)
+              layer_put (&wp.obj);
+          }
+      }
+    for (unsigned i = have_upper ? 1 : 0; i < n; i++)
+      {
+        struct probe p;
+        layer_probe (&layers[i], name, i + 1 < n, &p);
+        if (want_wh && p.kind != PR_ERROR)
+          {
+            struct probe wp;
+            layer_probe (&layers[i], whname, false, &wp);
+            if (wp.kind == PR_WHITEOUT)
+              {
+                if (p.kind == PR_NONDIR || p.kind == PR_DIR
+                    || p.kind == PR_DIR_OPAQUE)
+                  layer_put (&p.obj);
+                p.kind = PR_WHITEOUT;
+                p.err = 0;
+                p.obj = (struct layer_obj) { 0 };
+                memset (&p.st, 0, sizeof p.st);
+              }
+            else if (wp.kind == PR_ERROR)
+              {
+                if (p.kind == PR_NONDIR || p.kind == PR_DIR
+                    || p.kind == PR_DIR_OPAQUE)
+                  layer_put (&p.obj);
+                if (up.kind == PR_NONDIR || up.kind == PR_DIR
+                    || up.kind == PR_DIR_OPAQUE)
+                  layer_put (&up.obj);
+                merge_release (low);
+                free (low);
+                return wp.err;
+              }
+            else if (wp.kind != PR_ABSENT)
+              layer_put (&wp.obj);
+          }
+        if (!merge_feed (low, &p))
+          break;
+      }
+  }
   s->parent_merged = n > (have_upper ? 1u : 0u);
   s->upper = upper_slot_of (up.kind);
   s->lower_positive = low->kind != V_NEGATIVE;
@@ -217,6 +313,14 @@ link_whiteout (struct mut *m, struct txn_env *env, struct upper_obj *dir,
   return mode == LINK_REPLACE ? layer_unlink (m, dir, name) : 0;
 #endif
   return link_shared (m, env, &env->whiteout, true, dir, name, mode);
+}
+
+error_t
+txn_link_whiteout (struct mut *m, struct txn_env *env,
+		   struct upper_obj *dir, const char *name,
+		   enum link_mode mode)
+{
+  return link_whiteout (m, env, dir, name, mode);
 }
 
 /* ---- the staging directory ---- */
@@ -359,6 +463,13 @@ guard_publish (struct mut *m, struct txn_env *env, const struct txn_args *a,
 	err = ENAMETOOLONG;
     }
 
+  /* The guard record lands in work: charge its size against the
+     work quota before it is written.  Replacing an existing record
+     charges the new size on top (the old goes away in the same
+     plan, and the next walk sees the true total). */
+  if (!err)
+    err = quota_check_growth (&env->work.o, len,
+			      ovl_config.work_quota_kib);
   if (!err)
     err = layer_mkfile (&env->work, 0600, &file);
   if (!err)
@@ -449,7 +560,41 @@ struct guarded
   bool exists;                /* the directory is there */
   enum probe_kind kind;
   struct ovl_stat st;
+  bool marker_hidden;         /* a ".wh.<name>" marker also stands here */
+  bool marker_whiteout;       /* the marker itself is a whiteout form */
 };
+
+/* Is a ".wh.<name>" entry present in DIR?  The marker-aware probe
+   classifies a non-directory marker file as PR_WHITEOUT, which is
+   exactly the signal wanted; a directory marker counts as present
+   but is not a marker whiteout.  *IS_WHITEOUT says the entry is the
+   marker form (vs a directory marker). */
+static error_t
+marker_present (struct upper_obj *dir, const char *name, bool *present,
+		bool *is_whiteout)
+{
+  struct probe mp;
+  char whname[OVL_NAME_MAX + 1];
+  size_t len = strlen (name);
+
+  *present = false;
+  *is_whiteout = false;
+  if (len + 4 > OVL_NAME_MAX)
+    return 0;
+  memcpy (whname, ".wh.", 4);
+  memcpy (whname + 4, name, len);
+  whname[len + 4] = '\0';
+  layer_probe (&dir->o, whname, false, &mp);
+  if (mp.kind == PR_ERROR)
+    return mp.err;
+  *present = mp.kind == PR_WHITEOUT || mp.kind == PR_NONDIR
+    || mp.kind == PR_DIR || mp.kind == PR_DIR_OPAQUE;
+  *is_whiteout = mp.kind == PR_WHITEOUT;
+  if (mp.kind == PR_NONDIR || mp.kind == PR_DIR
+      || mp.kind == PR_DIR_OPAQUE)
+    layer_put (&mp.obj);
+  return 0;
+}
 
 static error_t
 guarded_look (struct txn_env *env, const struct guard_slot *slot,
@@ -459,15 +604,38 @@ guarded_look (struct txn_env *env, const struct guard_slot *slot,
   error_t err = walk_upper (env, slot->path, &g->dir, &g->exists);
 
   g->kind = PR_ABSENT;
+  g->marker_hidden = false;
+  g->marker_whiteout = false;
   if (err || !g->exists)
     return err;
-  layer_probe (&g->dir.o, slot->name, false, &p);
+  /* Raw probe: recovery must see the slot itself, not the merged
+     view.  A same-layer file hidden by its marker probes
+     PR_WHITEOUT through layer_probe and would look absent. */
+  layer_probe_raw (&g->dir.o, slot->name, false, &p);
   if (p.kind == PR_ERROR)
     return p.err;
   if (p.kind == PR_NONDIR || p.kind == PR_DIR)
     layer_put (&p.obj);
   g->kind = p.kind;
   g->st = p.st;
+  /* A sibling marker means a visible file here is the hidden
+     same-layer file (see recover_decide): probe for it so recovery
+     can tell the two apart. */
+  {
+    bool present = false, is_wh = false;
+    error_t merr = marker_present (&g->dir, slot->name, &present, &is_wh);
+    if (merr)
+      return merr;
+    /* Hidden occupant beside a marker: a non-directory at the
+       name (its raw kind), or a chrdev whiteout at the name with
+       any marker entry still beside it.  A marker alone at an
+       absent name slot is the ordinary marker-whiteout form and
+       needs no unlink. */
+    g->marker_whiteout = is_wh;
+    g->marker_hidden = p.kind == PR_NONDIR
+      ? present
+      : p.kind == PR_WHITEOUT && present;
+  }
   return 0;
 }
 
@@ -563,6 +731,29 @@ guard_refused (void (*log) (const char *msg, const char *name))
 
 /* *STUCK: the record stays and the staging directory must not be
    wiped.  */
+/* Unlink ".wh.<name>" beside SLOT's directory in DIR, synced.
+   Idempotent (ENOENT is success): every caller is a recovery rule
+   that may run again after its own interruption. */
+static error_t
+clear_marker (struct mut *m, struct upper_obj *dir, const char *name)
+{
+  char whname[OVL_NAME_MAX + 1];
+  size_t len = strlen (name);
+  error_t err;
+
+  if (len + 4 > OVL_NAME_MAX)
+    return 0;
+  memcpy (whname, ".wh.", 4);
+  memcpy (whname + 4, name, len);
+  whname[len + 4] = '\0';
+  err = layer_unlink (m, dir, whname);
+  if (err == ENOENT)
+    return 0;
+  if (err)
+    return err;
+  return layer_sync (&dir->o, true);
+}
+
 static error_t
 guard_resolve (struct mut *m, struct txn_env *env, const struct names *staged,
 	       bool *stuck, void (*log) (const char *msg, const char *name))
@@ -622,20 +813,45 @@ guard_resolve (struct mut *m, struct txn_env *env, const struct names *staged,
   /* Each change is synced before the record that asked for it goes.  */
   if (!err && (flags & GUARD_RENAME) && g[0].exists && g[1].exists)
     {
-      if (g[0].kind == PR_NONDIR && g[1].kind == PR_NONDIR
-	  && g[0].st.real_ino == g[1].st.real_ino
-	  && g[0].st.gen == g[1].st.gen)
+      if ((g[0].kind == PR_NONDIR && g[1].kind == PR_NONDIR
+	   && g[0].st.real_ino == g[1].st.real_ino
+	   && g[0].st.gen == g[1].st.gen)
+	  || (g[0].kind == PR_WHITEOUT && g[1].kind == PR_NONDIR))
 	{
-	  /* A file under both names: the whiteout was the step left.  */
-	  err = link_whiteout (m, env, &g[0].dir, slots[0].name,
-			       LINK_REPLACE);
-	  if (!err)
-	    err = layer_sync (&g[0].dir.o, true);
-	  g[0].kind = PR_WHITEOUT;
+	  /* A file under both names: the whiteout was the step left.
+	     A whiteout already at the source with the file at the
+	     target: a recovery interrupted after linking it (or the
+	     plan crashed after its commit) left only the target
+	     marker to clear.  Either way the rename is finished. */
+	  if (g[0].kind == PR_NONDIR)
+	    {
+	      err = link_whiteout (m, env, &g[0].dir, slots[0].name,
+				   LINK_REPLACE);
+	      if (!err)
+		err = layer_sync (&g[0].dir.o, true);
+	      g[0].kind = PR_WHITEOUT;
+	    }
+	  /* A marker at the target would go on hiding the name the
+	     rename just gave the file: clear it in the same recovery,
+	     or the finished rename shows the lower file, not the data.
+	     Runs after the source whiteout above, synced before the
+	     record goes, and only while the marker is still a marker
+	     whiteout. */
+	  if (!err && g[1].marker_whiteout)
+	    err = clear_marker (m, &g[1].dir, slots[1].name);
+	  /* The marker is gone: refresh the flags captured before it,
+	     or the recover_decide loop below would unlink the live
+	     target file as the "hidden" occupant. */
+	  g[1].marker_whiteout = false;
+	  g[1].marker_hidden = false;
 	}
       else if (g[0].kind == PR_DIR && g[1].kind == PR_ABSENT
-	       && layer_rename (m, &g[0].dir, slots[0].name, &g[1].dir,
-				slots[1].name, true) == 0)
+	       && (g[1].marker_hidden
+		   ? (layer_unlink (m, &g[1].dir, slots[1].name) == 0
+		      && layer_rename (m, &g[0].dir, slots[0].name, &g[1].dir,
+				       slots[1].name, true) == 0)
+		   : (layer_rename (m, &g[0].dir, slots[0].name, &g[1].dir,
+				    slots[1].name, true) == 0)))
 	{
 	  /* The directory had not moved yet.  If the filesystem refuses
 	     the move now, the rules below still leave no slot bare.  */
@@ -644,17 +860,53 @@ guard_resolve (struct mut *m, struct txn_env *env, const struct names *staged,
 	    err = layer_sync (&g[1].dir.o, true);
 	  g[0].kind = PR_ABSENT;
 	  g[1].kind = PR_DIR;
+	  /* A marker cleared by the plan before the rename would go
+	     on hiding the moved directory: clear it here as well. */
+	  if (!err && g[1].marker_whiteout)
+	    err = clear_marker (m, &g[1].dir, slots[1].name);
+	  g[1].marker_whiteout = false;
+	  g[1].marker_hidden = false;
 	}
     }
+
+  /* A marker still standing at a guarded rename target whose
+     source file already moved (or never needed a whiteout) hides
+     the finished name: clear it here too, not only in the
+     both-names rule above.  Only a target still holding its
+     marker qualifies; the unlink itself is idempotent.  The
+     both-names FILE case is deliberately excluded: there the
+     file is still reachable under the source name as well, and
+     clearing the marker before the source whiteout below would
+     leave recovery interrupted between the two links with either
+     name showing the file.  Link the source whiteout first (the
+     both-names rule), then clear. */
+  if (!err && (flags & GUARD_RENAME) && n == 2 && g[1].exists
+      && g[1].marker_whiteout
+      && ((g[1].kind == PR_DIR && g[0].kind == PR_ABSENT)
+	  || (g[0].kind == PR_WHITEOUT && g[1].kind != PR_NONDIR)))
+    err = clear_marker (m, &g[1].dir, slots[1].name);
+  g[1].marker_whiteout = false;
+  g[1].marker_hidden = false;
   for (unsigned i = 0; !err && i < n; i++)
-    if ((flags & (i == 0 ? GUARD_SRC : GUARD_DST))
-	&& recover_decide (g[i].exists, upper_slot_of (g[i].kind))
-	== GA_LINK_WHITEOUT)
-      {
-	err = link_whiteout (m, env, &g[i].dir, slots[i].name, LINK_EXCL);
-	if (!err)
-	  err = layer_sync (&g[i].dir.o, true);
-      }
+    {
+      enum guard_action act = GA_NOTHING;
+      if ((flags & (i == 0 ? GUARD_SRC : GUARD_DST)))
+	act = recover_decide (g[i].exists, upper_slot_of (g[i].kind),
+			      g[i].marker_hidden);
+      if (act == GA_LINK_WHITEOUT || act == GA_UNLINK_HIDDEN)
+	{
+	  /* GA_UNLINK_HIDDEN: a marker-clearing plan left the
+	     same-layer file it hid still at the name.  Remove it
+	     before the exclusive whiteout link, then fall through
+	     to that link. */
+	  if (act == GA_UNLINK_HIDDEN)
+	    err = layer_unlink (m, &g[i].dir, slots[i].name);
+	  if (!err)
+	    err = link_whiteout (m, env, &g[i].dir, slots[i].name, LINK_EXCL);
+	  if (!err)
+	    err = layer_sync (&g[i].dir.o, true);
+	}
+    }
 
   for (unsigned i = 0; i < 2; i++)
     if (g[i].exists && g[i].dir.o.handle)
@@ -778,6 +1030,17 @@ run_step (struct mut *m, struct txn_env *env, const struct step *s,
 			   ref_name (a, s->name2), s->excl);
     case ST_UNLINK:
       return layer_unlink (m, dir, name);
+    case ST_UNLINK_MARKER:
+      {
+	char whname[OVL_NAME_MAX + 1];
+	size_t len = strlen (name);
+	if (len + 4 > OVL_NAME_MAX)
+	  return ENAMETOOLONG;
+	memcpy (whname, ".wh.", 4);
+	memcpy (whname + 4, name, len);
+	whname[len + 4] = '\0';
+	return layer_unlink (m, dir, whname);
+      }
     case ST_RMDIR:
       return layer_rmdir (m, dir, name);
     case ST_GUARD_SET:
@@ -820,7 +1083,7 @@ static bool
 changes_names (enum step_op op)
 {
   return op == ST_LINK || op == ST_RENAME || op == ST_UNLINK
-    || op == ST_RMDIR;
+    || op == ST_UNLINK_MARKER || op == ST_RMDIR;
 }
 
 /* Put back what the steps before the commit changed in upper, newest
@@ -844,6 +1107,14 @@ undo (struct mut *m, struct txn_env *env, const struct plan *p,
       else if (s->op == ST_UNLINK)
 	err = link_whiteout (m, env, ref_obj (env, a, s->dir),
 			     ref_name (a, s->name), LINK_EXCL);
+      else if (s->op == ST_UNLINK_MARKER)
+	{
+	  /* The marker file is gone and cannot be remade (its data was
+	     the layer's).  A chrdev whiteout at the name puts the slot
+	     back to the same view until the operation is retried. */
+	  err = link_whiteout (m, env, ref_obj (env, a, s->dir),
+			       ref_name (a, s->name), LINK_EXCL);
+	}
       else if (s->op == ST_LINK)
 	err = layer_unlink (m, ref_obj (env, a, s->dir),
 			    ref_name (a, s->name));
@@ -908,6 +1179,27 @@ txn_run (struct mut *m, struct txn_env *env, const struct plan *p,
 
   if (i > p->commit)
     {
+      /* Past the commit nothing is undone.  The marker unlink is
+	 the one post-commit step whose failure leaves the view
+	 half-renamed (the marker still hides the target name):
+	 retry it once, as recovery would, and continue forward.
+	 Other post-commit failures keep the established contract:
+	 the record stands and writes stop. */
+      error_t again = p->steps[i].op == ST_UNLINK_MARKER
+	? run_step (m, env, &p->steps[i], a) : err;
+      if (!again)
+	{
+	  a->done = i + 1;
+	  for (i++; i < end; i++)
+	    {
+	      err = run_step (m, env, &p->steps[i], a);
+	      if (err)
+		break;
+	      a->done = i + 1;
+	    }
+	  if (!err)
+	    return 0;
+	}
       /* The record stands for changes that may not be on disk, or it
 	 could not be removed for good.  The next plan with a guard would
 	 replace it, and later operations would make it stale.  */

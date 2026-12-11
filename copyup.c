@@ -19,6 +19,7 @@
    Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111, USA. */
 
 #include "copyup.h"
+#include "quota.h"
 
 #include <fcntl.h>
 #include <stdio.h>
@@ -37,6 +38,24 @@ error_t
 copyup_writable (void)
 {
   return ovl_config.writable && !ovl_env.failed ? 0 : EROFS;
+}
+
+error_t
+quota_grow_upper (uint64_t add_bytes)
+{
+  if (!ovl_config.have_upper)
+    return 0;
+  return quota_check_growth (&ovl_env.upper_root.o, add_bytes,
+			     ovl_config.upper_quota_kib);
+}
+
+error_t
+quota_grow_work (uint64_t add_bytes)
+{
+  if (!ovl_config.have_upper)
+    return 0;
+  return quota_check_growth (&ovl_env.work.o, add_bytes,
+			     ovl_config.work_quota_kib);
 }
 
 /* The record that makes an upper file what the lower object ST is: its
@@ -167,6 +186,10 @@ copyup_one_dir (struct mut *m, struct node *d)
     err = type_record (&d->nn->lowers[0], &lst, &argz, &argz_len);
   if (!err)
     err = layer_stat (&node_upper (held[1])->o, &restore);
+  /* A copied-up directory allocates its own blocks in upper
+     (mut_lock held here): charge them before the plan runs. */
+  if (!err)
+    err = quota_grow_upper ((uint64_t) lst.blocks * 512u);
   if (!err)
     {
       attrs_of (&lst, argz, argz_len, &attrs);
@@ -232,6 +255,22 @@ publish (struct node *np, const struct plan *plan, struct txn_args *args,
   mut_unlock_nodes (m, held, 1);
 
   err = copyup_writable ();
+  /* Publishing a copied-up file allocates its blocks in upper:
+     account the copy's size (the lower's allocated size) against
+     the upper quota before it gets a name.  A detached copy gets
+     no name and vanishes with its port; skip the charge.  The
+     check runs under mut_lock (held here), so the walk it does
+     cannot race a concurrent publish.  On refusal the caller
+     (copyup_file) drops the staging copy, so nothing leaks. */
+  if (!err && !detached)
+    {
+      struct ovl_stat cst;
+      error_t qerr = layer_stat (&args->tmp0.o, &cst);
+      if (!qerr)
+	qerr = quota_grow_upper ((uint64_t) cst.blocks * 512u);
+      if (qerr)
+	err = qerr;
+    }
   if (!err && !detached)
     err = copyup_ensure_dir (m, np->nn->parent);
   if (!err)

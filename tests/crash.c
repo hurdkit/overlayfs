@@ -61,6 +61,7 @@
    so "old or new" also means that no deleted lower name is back and no
    file's data is gone or unsynced under its name.  */
 
+#include "../quota.h"
 #include "../txn.h"
 #include "layer_model.h"
 
@@ -72,6 +73,10 @@
 
 struct mut { int unused; };
 static struct mut the_mut;
+
+/* txn_exec's guard quota check reads the mount config; the host
+   matrix runs with quotas unlimited (0) unless a test sets them. */
+struct ovl_config ovl_config;
 
 static int failures;
 static unsigned long n_runs, n_m1, n_m1_recovery, n_m2, n_m2_recovery,
@@ -151,14 +156,67 @@ view_walk (struct view *v, const char *prefix, const struct layer_obj *dirs,
       char path[64];
       snprintf (path, sizeof path, "%s%s%s", prefix, *prefix ? "/" : "",
 		names[k]);
+      /* The oracle is the production lookup rule, marker and all:
+         each layer answers for the name and its ".wh.<name>"
+         marker, first hit decides (see lookup.c).  Probing the
+         name alone would let a marker resurrect its target.  A
+         marker NAME is never a view entry of its own: the readdir
+         snapshot consumes every ".wh.<target>" entry (directory
+         markers included) as a whiteout of its target, so the
+         oracle skips the name outright.  The directory-marker
+         entry still counts through its target's scan, where it
+         probes ordinary and hides nothing. */
+      {
+	size_t tl;
+	if (merge_wh_target (names[k], strlen (names[k]), &tl))
+	  continue;
+      }
       merge_init (m);
-      for (unsigned d = 0; d < ndirs; d++)
-	{
-	  struct probe p;
-	  layer_probe (&dirs[d], names[k], d + 1 < ndirs, &p);
-	  if (!merge_feed (m, &p))
-	    break;
-	}
+      {
+	char whname[OVL_NAME_MAX + 1];
+	bool want_wh = false;
+	size_t nlen = strlen (names[k]), tl;
+	if (!merge_wh_target (names[k], nlen, &tl)
+	    && nlen + 4 <= OVL_NAME_MAX)
+	  {
+	    memcpy (whname, ".wh.", 4);
+	    memcpy (whname + 4, names[k], nlen);
+	    whname[nlen + 4] = '\0';
+	    want_wh = true;
+	  }
+	for (unsigned d = 0; d < ndirs; d++)
+	  {
+	    struct probe p;
+	    layer_probe (&dirs[d], names[k], d + 1 < ndirs, &p);
+	    if (want_wh && p.kind != PR_ERROR)
+	      {
+		struct probe wp;
+		layer_probe (&dirs[d], whname, false, &wp);
+		if (wp.kind == PR_WHITEOUT)
+		  {
+		    if (p.kind == PR_NONDIR || p.kind == PR_DIR
+			|| p.kind == PR_DIR_OPAQUE)
+		      layer_put (&p.obj);
+		    p.kind = PR_WHITEOUT;
+		    p.err = 0;
+		    p.obj = (struct layer_obj) { 0 };
+		    memset (&p.st, 0, sizeof p.st);
+		  }
+		else if (wp.kind == PR_ERROR)
+		  {
+		    if (p.kind == PR_NONDIR || p.kind == PR_DIR
+			|| p.kind == PR_DIR_OPAQUE)
+		      layer_put (&p.obj);
+		    merge_feed (m, &wp);
+		    break;
+		  }
+		else if (wp.kind != PR_ABSENT)
+		  layer_put (&wp.obj);
+	      }
+	    if (!merge_feed (m, &p))
+	      break;
+	  }
+      }
       if (m->kind == V_ERROR)
 	abort ();
       if (m->kind == V_NONDIR)
@@ -295,10 +353,12 @@ view_print (const char *title, const struct view *v)
 /* ---- slot states ---- */
 
 /* What the two lower layers hold at the name.  */
-enum { L_NONE, L_FILE, L_DIR, L_DIR_FULL, L_DIR_DIR, L_WHITEOUT_FILE, L_MAX };
-/* What upper holds.  */
+enum { L_NONE, L_FILE, L_DIR, L_DIR_FULL, L_DIR_DIR, L_WHITEOUT_FILE,
+       L_MARKER_FILE, L_MARKER_DIR, L_SAME_FILE, L_SAME_DIR, L_MAX };
+/* What upper holds. */
 enum { U_ABSENT, U_WHITEOUT, U_FILE, U_DIR, U_DIR_WH, U_DIR_OPAQUE,
-       U_DIR_OPAQUE_WH, U_DIR_FULL, U_MAX };
+       U_DIR_OPAQUE_WH, U_DIR_FULL, U_MARKER, U_FILE_MARKER,
+       U_WHITEOUT_MARKER, U_MAX };
 
 static void
 add_in (unsigned layer, const char *base, const char *leaf, char kind,
@@ -333,6 +393,52 @@ build_slot (int U, int L, const char *path, int tag)
       model_add (1, path, 'w', 0);
       model_add (2, path, 'f', tag + 4);
       break;
+    case L_MARKER_FILE:
+      /* An OCI ".wh.<base>" file in layer 1 hides <base> in layer 2;
+	 path is ".../<base>", so the marker is its sibling. */
+      {
+	const char *slash = strrchr (path, '/');
+	char mpath[64];
+	snprintf (mpath, sizeof mpath, "%.*s/.wh.%s",
+		  (int) (slash - path), path, slash + 1);
+	model_add (1, mpath, 'f', tag + 7);
+	model_add (2, path, 'f', tag + 4);
+	break;
+      }
+    case L_MARKER_DIR:
+      {
+	const char *slash = strrchr (path, '/');
+	char mpath[64];
+	snprintf (mpath, sizeof mpath, "%.*s/.wh.%s",
+		  (int) (slash - path), path, slash + 1);
+	/* A directory marker is ordinary: the name stays visible. */
+	model_add (1, mpath, 'd', 0);
+	model_add (2, path, 'f', tag + 4);
+	break;
+      }
+    case L_SAME_FILE:
+      {
+	const char *slash = strrchr (path, '/');
+	char mpath[64];
+	snprintf (mpath, sizeof mpath, "%.*s/.wh.%s",
+		  (int) (slash - path), path, slash + 1);
+	/* Ill-formed same-layer pair: marker and target together in
+	   layer 1.  Within-layer rule: the marker hides the target. */
+	model_add (1, mpath, 'f', tag + 7);
+	model_add (1, path, 'f', tag + 4);
+	break;
+      }
+    case L_SAME_DIR:
+      {
+	const char *slash = strrchr (path, '/');
+	char mpath[64];
+	snprintf (mpath, sizeof mpath, "%.*s/.wh.%s",
+		  (int) (slash - path), path, slash + 1);
+	model_add (1, mpath, 'f', tag + 7);
+	model_add (1, path, 'd', 0);
+	add_in (1, path, "h", 'f', tag + 2);
+	break;
+      }
     }
   switch (U)
     {
@@ -342,6 +448,40 @@ build_slot (int U, int L, const char *path, int tag)
     case U_FILE:
       model_add (0, path, 'f', tag + 5);
       break;
+    case U_MARKER:
+      {
+	const char *slash = strrchr (path, '/');
+	char mpath[64];
+	snprintf (mpath, sizeof mpath, "%.*s/.wh.%s",
+		  (int) (slash - path), path, slash + 1);
+	model_add (0, mpath, 'f', tag + 8);
+	break;
+      }
+    case U_WHITEOUT_MARKER:
+      /* A crashed conversion pair: a chrdev whiteout at the name
+	 beside its ".wh.<name>" marker.  slot_probe must report the
+	 marker form with the whiteout counted as the hidden occupant,
+	 or the marker plans would unlink the marker and resurrect the
+	 lower name behind the whiteout. */
+      model_add (0, path, 'w', 0);
+      {
+	const char *slash = strrchr (path, '/');
+	char mpath[64];
+	snprintf (mpath, sizeof mpath, "%.*s/.wh.%s",
+		  (int) (slash - path), path, slash + 1);
+	model_add (0, mpath, 'f', tag + 8);
+	break;
+      }
+    case U_FILE_MARKER:
+      model_add (0, path, 'f', tag + 5);
+      {
+	const char *slash = strrchr (path, '/');
+	char mpath[64];
+	snprintf (mpath, sizeof mpath, "%.*s/.wh.%s",
+		  (int) (slash - path), path, slash + 1);
+	model_add (0, mpath, 'f', tag + 8);
+	break;
+      }
     case U_DIR: case U_DIR_WH: case U_DIR_OPAQUE: case U_DIR_OPAQUE_WH:
     case U_DIR_FULL:
       model_add (0, path, 'd', 0);
@@ -1433,13 +1573,67 @@ test_guard_record (void)
 	fail ("the path '%s' is refused", good_path[i]);
     }
 
-  if (recover_decide (true, US_ABSENT) != GA_LINK_WHITEOUT
-      || recover_decide (false, US_ABSENT) != GA_NOTHING
-      || recover_decide (true, US_WHITEOUT) != GA_NOTHING
-      || recover_decide (true, US_NONDIR) != GA_NOTHING
-      || recover_decide (true, US_DIR) != GA_NOTHING
-      || recover_decide (true, US_DIR_OPAQUE) != GA_NOTHING)
+  if (recover_decide (true, US_ABSENT, false) != GA_LINK_WHITEOUT
+      || recover_decide (false, US_ABSENT, false) != GA_NOTHING
+      || recover_decide (true, US_WHITEOUT, false) != GA_NOTHING
+      || recover_decide (true, US_NONDIR, false) != GA_NOTHING
+      || recover_decide (true, US_DIR, false) != GA_NOTHING
+      || recover_decide (true, US_DIR_OPAQUE, false) != GA_NOTHING
+      || recover_decide (true, US_NONDIR, true) != GA_UNLINK_HIDDEN
+      || recover_decide (false, US_NONDIR, true) != GA_NOTHING
+      || recover_decide (true, US_DIR, true) != GA_NOTHING
+      || recover_decide (true, US_WHITEOUT, true) != GA_UNLINK_HIDDEN
+      || recover_decide (true, US_WHITEOUT, false) != GA_NOTHING)
     fail ("recover_decide");
+}
+
+/* Quota walk regressions: a hard-linked object counts once, a
+   ".wh.<dir>" directory marker is not descended into, and a huge
+   block count saturates instead of wrapping under the limit. */
+static void
+test_quota_walk (void)
+{
+  uint64_t bytes = 0;
+  int shared;
+
+  context = "quota walk";
+  model_reset (NLOWER);
+  model_add (0, "p", 'd', 0);
+  /* Two names for one upper file (a hard link), each with bytes. */
+  shared = model_add (0, "p/a", 'f', 11);
+  model.obj[shared].nbytes = 1000;
+  {
+    int dir = model_find (0, "p");
+    struct mobj *d = &model.obj[dir];
+    strcpy (d->ent[d->nent].name, "b");
+    d->ent[d->nent++].obj = shared;
+    model.obj[shared].nlink++;
+  }
+  /* A directory marker with a child: only the two directory entries
+     themselves may count, never the child under the marker. */
+  model_add (0, "p/.wh.dir", 'd', 0);
+  model_add (0, "p/.wh.dir/child", 'f', 12);
+  model.obj[model_find (0, "p/.wh.dir/child")].nbytes = 5000;
+  model_add (0, "p/huge", 'f', 13);
+  model.obj[model_find (0, "p/huge")].nbytes = 120;
+
+  quota_walk_bytes (&(struct layer_obj) { model.root[0] + 1, 0 }, &bytes);
+  /* p (0 bytes: model dirs carry no nbytes) + shared once (1000 ->
+     2 blocks = 1024) + .wh.dir itself (0) + huge (120 -> 1 block =
+     512).  The marker child (5000) and the second link of shared
+     must not count. */
+  if (bytes != 1024 + 512)
+    fail ("quota walk counts %llu, want %llu (hardlink dedupe, "
+	  "marker non-descent)", (unsigned long long) bytes,
+	  (unsigned long long) (1024 + 512));
+
+  /* An already-over tree refuses even zero growth (the walk total
+     above is 1536 bytes > a 1 KiB limit). */
+  {
+    struct layer_obj r = { model.root[0] + 1, 0 };
+    if (quota_check_growth (&r, 0, 1) != EDQUOT)
+      fail ("quota growth accepts an already-over tree");
+  }
 }
 
 static void
@@ -1483,6 +1677,7 @@ int
 main (void)
 {
   test_guard_record ();
+  test_quota_walk ();
   test_mount ();
 
   for (int op = 0; op < OP_RENAME; op++)

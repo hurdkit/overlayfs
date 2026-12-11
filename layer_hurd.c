@@ -19,6 +19,7 @@
    Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111, USA. */
 
 #include "layer.h"
+#include "merge.h"              /* merge_wh_target: OCI .wh. whiteouts */
 #include "stats.h"
 
 #include <dirent.h>
@@ -416,9 +417,9 @@ layer_put (struct layer_obj *obj)
   obj->handle = MACH_PORT_NULL;
 }
 
-void
-layer_probe (const struct layer_obj *dir, const char *name,
-	     bool want_opaque, struct probe *out)
+static void
+layer_probe_impl (const struct layer_obj *dir, const char *name,
+		  bool want_opaque, bool raw, struct probe *out)
 {
   mach_port_t port, marker;
   error_t err;
@@ -478,6 +479,25 @@ layer_probe (const struct layer_obj *dir, const char *name,
         }
     }
 
+  /* An OCI ".wh.<target>" entry is a whiteout of <target> in any
+     layer (see merge_wh_target).  Only the name matters and only a
+     non-directory marker counts: a directory named ".wh.<target>"
+     is an ordinary directory (it hides nothing, and stays
+     listable).  Consume a non-directory marker as the whiteout:
+     drop the port without classifying or keeping it.  */
+  {
+    size_t tlen;
+    if (!raw && merge_wh_target (name, strlen (name), &tlen)
+	&& !S_ISDIR (out->st.mode))
+      {
+        port_drop (port);
+        out->kind = PR_WHITEOUT;
+        out->st = (struct ovl_stat) { 0 };
+        out->obj = (struct layer_obj) { 0 };
+        return;
+      }
+  }
+
   out->kind = S_ISDIR (out->st.mode) ? PR_DIR : PR_NONDIR;
   if (out->kind == PR_DIR && want_opaque)
     {
@@ -499,6 +519,20 @@ layer_probe (const struct layer_obj *dir, const char *name,
     }
   out->obj.handle = port;
   out->obj.layer = dir->layer;
+}
+
+void
+layer_probe (const struct layer_obj *dir, const char *name,
+	     bool want_opaque, struct probe *out)
+{
+  layer_probe_impl (dir, name, want_opaque, false, out);
+}
+
+void
+layer_probe_raw (const struct layer_obj *dir, const char *name,
+		 bool want_opaque, struct probe *out)
+{
+  layer_probe_impl (dir, name, want_opaque, true, out);
 }
 
 error_t

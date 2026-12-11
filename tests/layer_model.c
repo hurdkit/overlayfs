@@ -20,6 +20,7 @@
    Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111, USA. */
 
 #include "layer_model.h"
+#include "../merge.h"           /* merge_wh_target, as in layer_hurd.c */
 
 #include <dirent.h>
 #include <stdio.h>
@@ -553,11 +554,16 @@ fill_stat (int i, struct ovl_stat *st)
   st->nlink = o->nlink;
   st->uid = o->uid;
   st->size = o->nbytes;
+  /* Allocated-block accounting for quota walks: one 512-byte block
+     per started block of data, like ext2fs.  Directories carry
+     their entry bytes so a tree's total is nonzero. */
+  st->blocks = o->nbytes ? (o->nbytes + 511) / 512 : 0;
+  st->blksize = 4096;
 }
 
-void
-layer_probe (const struct layer_obj *dir, const char *name, bool want_opaque,
-	     struct probe *out)
+static void
+layer_probe_impl (const struct layer_obj *dir, const char *name,
+		  bool want_opaque, bool raw, struct probe *out)
 {
   const struct mobj *d = obj_of (dir);
   memset (out, 0, sizeof *out);
@@ -569,6 +575,19 @@ layer_probe (const struct layer_obj *dir, const char *name, bool want_opaque,
     }
   int i = d->ent[at].obj;
   fill_stat (i, &out->st);
+  /* Merge-wh_target: a non-directory ".wh.<target>" entry probes
+     as a whiteout, matching layer_hurd.c; a directory of that name
+     is ordinary.  A model whiteout (MK_WHITEOUT, e.g. ".wh.foo"
+     made with kind 'w') also probes as one here.  */
+  {
+    size_t tlen;
+    if (!raw && merge_wh_target (name, strlen (name), &tlen) && model.obj[i].kind != MK_DIR)
+      {
+        out->kind = PR_WHITEOUT;
+        out->st = (struct ovl_stat) { 0 };
+        return;
+      }
+  }
   if (model.obj[i].kind == MK_WHITEOUT)
     {
       out->kind = PR_WHITEOUT;
@@ -578,6 +597,20 @@ layer_probe (const struct layer_obj *dir, const char *name, bool want_opaque,
   out->kind = model.obj[i].kind != MK_DIR ? PR_NONDIR
     : want_opaque && find_ent (&model.obj[i], OVL_OPAQUE_NAME) >= 0
     ? PR_DIR_OPAQUE : PR_DIR;
+}
+
+void
+layer_probe (const struct layer_obj *dir, const char *name, bool want_opaque,
+	     struct probe *out)
+{
+  layer_probe_impl (dir, name, want_opaque, false, out);
+}
+
+void
+layer_probe_raw (const struct layer_obj *dir, const char *name,
+		 bool want_opaque, struct probe *out)
+{
+  layer_probe_impl (dir, name, want_opaque, true, out);
 }
 
 error_t

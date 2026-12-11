@@ -141,6 +141,11 @@ struct build
   const struct layer_obj *dir;
   /* The emptiness test: stop at the first entry that is visible.  */
   bool until_visible, visible;
+  /* Targets whited out by markers in the layer being walked, so a
+     same-layer target is hidden whatever order the layer lists its
+     entries in.  Collected by a pre-pass over this layer (see
+     build_layers); NULL/empty outside a layer walk. */
+  struct dirsnap *markers;
 };
 
 static bool
@@ -156,6 +161,58 @@ type_is_known (uint8_t d_type)
     }
 }
 
+/* Is NAME a target of a marker already collected for this layer? */
+static bool
+layer_marker_hides (struct build *b, const struct layer_dirent *ent)
+{
+  if (!b->markers)
+    return false;
+  return dirsnap_has (b->markers, ent);
+}
+
+/* Pre-pass over one layer: collect every non-directory ".wh.<target>"
+   marker's target, classifying unknown-type entries by probe.  This
+   makes the same-layer rule order-independent: without it, a target
+   listed before its marker would be added visible and the later
+   marker would find the name already owned. */
+static error_t
+collect_entry (void *ctx, const struct layer_dirent *ent)
+{
+  struct build *b = ctx;
+  size_t tlen;
+  const char *target = merge_wh_target (ent->name, ent->namlen, &tlen);
+  if (!target)
+    return 0;
+  if (ent->d_type != DT_UNKNOWN && type_is_known (ent->d_type))
+    {
+      if (ent->d_type == DT_DIR)
+	return 0;		/* a directory marker is ordinary */
+    }
+  else
+    {
+      struct probe p;
+      layer_probe (b->dir, ent->name, false, &p);
+      switch (p.kind)
+	{
+	case PR_ABSENT:
+	  return 0;
+	case PR_ERROR:
+	  return p.err;
+	case PR_WHITEOUT:
+	  break;
+	default:
+	  layer_put (&p.obj);
+	  return 0;		/* ordinary entry (incl. directory) */
+	}
+    }
+  {
+    struct layer_dirent gone = {
+      .name = target, .namlen = tlen, .real_ino = ent->real_ino,
+    };
+    return dirsnap_add (b->markers, b->dir->layer, &gone, true, DT_CHR);
+  }
+}
+
 static error_t
 build_entry (void *ctx, const struct layer_dirent *ent)
 {
@@ -167,8 +224,49 @@ build_entry (void *ctx, const struct layer_dirent *ent)
   if (dirsnap_has (b->snap, ent) || merge_name_reserved (e.name, e.namlen))
     return 0;
 
+  /* Same-layer marker: the target is hidden in this layer whatever
+     the listing order (see collect_entry).  Record the whiteout in
+     the snapshot too, so deeper layers stay hidden. */
+  if (layer_marker_hides (b, ent))
+    {
+      struct layer_dirent gone = *ent;
+      return dirsnap_add (b->snap, b->dir->layer, &gone, true, DT_CHR);
+    }
+
+  /* An OCI ".wh.<target>" entry whiteouts <target>, not itself: hide
+     the target name (owned here, dropped at seal) and never show the
+     marker.  Recognised by name alone, in every layer, for a
+     non-directory entry (a directory of that name is ordinary, as
+     in layer_probe).  Entries are fed top layer first, so a marker
+     hides only names not already owned by a higher layer: the
+     precedence the lookup scan enforces, for free.  The directory
+     test cannot rely on the layer's d_type alone (ext2fs reports
+     DT_UNKNOWN): an unknown-type marker is classified by probe
+     below, and only then taken as a whiteout. */
+  {
+    size_t tlen;
+    const char *target = merge_wh_target (e.name, e.namlen, &tlen);
+    if (target && (d_type != DT_DIR && type_is_known (d_type)))
+      {
+        struct layer_dirent gone = {
+          .name = target, .namlen = tlen, .real_ino = e.real_ino,
+        };
+        if (dirsnap_has (b->snap, &gone))
+          return 0;             /* a higher layer owns the target */
+        /* Record the whiteout even on the emptiness walk: it must
+           hide the target in the layers below, or rmdir would see
+           the hidden lower entry as visible.  It is not itself a
+           visible entry, so the walk continues past it. */
+        return dirsnap_add (b->snap, b->dir->layer, &gone, true, DT_CHR);
+      }
+  }
+
   /* A whiteout is a character device, and ext2fs and tmpfs report no
-     type at all, so those entries cost a lookup and a stat each.  */
+     type at all, so those entries cost a lookup and a stat each.  An
+     unknown-type OCI marker reaches here too (the block above only
+     takes known non-directories): the probe classifies it, and a
+     PR_WHITEOUT answer for a ".wh.<target>" name whiteouts the
+     target, not the marker. */
   if (!type_is_known (d_type))
     {
       struct probe p;
@@ -180,8 +278,22 @@ build_entry (void *ctx, const struct layer_dirent *ent)
 	case PR_ERROR:
 	  return p.err;
 	case PR_WHITEOUT:
-	  whiteout = true;
-	  break;
+	  {
+	    size_t tlen;
+	    const char *target = merge_wh_target (e.name, e.namlen, &tlen);
+	    if (target)
+	      {
+		struct layer_dirent gone = {
+		  .name = target, .namlen = tlen, .real_ino = e.real_ino,
+		};
+		if (dirsnap_has (b->snap, &gone))
+		  return 0;
+		return dirsnap_add (b->snap, b->dir->layer, &gone,
+				    true, DT_CHR);
+	      }
+	    whiteout = true;
+	    break;
+	  }
 	default:
 	  d_type = IFTODT (p.st.mode);
 	  e.real_ino = p.st.real_ino;
@@ -207,12 +319,30 @@ build_layers (struct build *b, const struct layer_obj *layers, unsigned n)
     {
       struct layer_io io;
       b->dir = &layers[i];
-      err = layer_io_open (b->dir, O_READ, &io);
+      /* Collect this layer's marker targets first (see
+	 collect_entry), then walk entries with them in hand.  The
+	 marker set is per-layer: freed before the next layer. */
+      err = dirsnap_new (&b->markers);
       if (!err)
 	{
-	  err = layer_readdir (&io, build_entry, b);
-	  layer_io_close (&io);
+	  err = layer_io_open (b->dir, O_READ, &io);
+	  if (!err)
+	    {
+	      err = layer_readdir (&io, collect_entry, b);
+	      layer_io_close (&io);
+	    }
 	}
+      if (!err)
+	{
+	  err = layer_io_open (b->dir, O_READ, &io);
+	  if (!err)
+	    {
+	      err = layer_readdir (&io, build_entry, b);
+	      layer_io_close (&io);
+	    }
+	}
+      dirsnap_free (b->markers);
+      b->markers = NULL;
     }
   return err;
 }

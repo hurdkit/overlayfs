@@ -192,8 +192,12 @@ point (client names, flags, permissions against the overlay's own stat, the
 Linux permission model). Nothing inside re-checks.
 
 **What it does not do.** No redirect, index, metacopy, xino option, or
-xattr whiteout. No crossing of active translators inside layers. No handling of the OCI `.wh.<name>` file form; only
-`.wh..wh..opq` is reserved. No timeouts on layer RPCs.
+xattr whiteout. No crossing of active translators inside layers. No timeouts on layer RPCs.
+
+An OCI `.wh.<name>` entry in any layer is a whiteout of `<name>`
+by name alone (`merge_wh_target` in `merge.c`); the file behind it
+is consumed and never shown, and the opaque marker
+`.wh..wh..opq` remains the only reserved name.
 
 **Interface depth.** The shell sees about a dozen functions:
 `layer_probe`, `merge_feed`, `node_get`, `node_io`, `copyup_ensure`,
