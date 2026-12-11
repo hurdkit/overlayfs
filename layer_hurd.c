@@ -46,6 +46,8 @@
 #include <pthread.h>
 
 static error_t layer_err (kern_return_t err);
+static void port_drop (mach_port_t port);
+static void port_retain (mach_port_t port);
 
 /* Layer-RPC deadlines (--layer-timeout=SECONDS).
 
@@ -82,8 +84,12 @@ static error_t layer_err (kern_return_t err);
    The deadline is per RPC, not per operation: only the single call
    in flight is bounded, so a long copy-up of many chunks is bounded
    chunk by chunk.  0 (the default when the option is absent)
-   disables the watchdog: rpc_begin is a no-op and rpc_end is just
-   layer_err, so behaviour is exactly as before this option.
+   leaves layer_set_timeout a no-op, so rpc_begin never opens a
+   bracket and rpc_end is just layer_err: behaviour is exactly as
+   before this option.  Mount-time name resolution
+   (file_name_lookup in open_dir_path, file_name_lookup_under in
+   layer_ancestry) is not bracketed: those calls run before or
+   outside the bracketed paths by construction.
 
    Slots are claimed once per thread (TLS) and never recycled: the
    table holds RPC_WATCHDOG_MAX threads, far above libnetfs's pool,
@@ -93,23 +99,51 @@ static error_t layer_err (kern_return_t err);
 
 #define RPC_WATCHDOG_MAX 1024
 
+/* Bracket nesting actually occurring today is at most 1 (every
+   nested-looking sequence in layer_hurd.c closes its bracket before
+   the next opens), but depth is tracked correctly regardless: each
+   level keeps its own port and deadline, and the slot holds a send
+   right on every port in flight so a recycled port name can never
+   be interrupted by mistake after the layer object is dropped.
+   Brackets past RPC_MAX_DEPTH are counted (overflow) so ends stay
+   paired, but are not watchdog-tracked: their calls run unbounded
+   and report layer_err only.  That is safe today (depth never
+   exceeds 1) and keeps a future nesting bug from corrupting the
+   tracked levels. */
+#define RPC_MAX_DEPTH 8
+
 struct rpc_slot
 {
-  mach_port_t port;         /* target of the call in flight */
-  uint64_t deadline_ms;     /* CLOCK_MONOTONIC ms; 0 = idle */
-  unsigned depth;           /* nested brackets (lookup_one in probe) */
+  mach_port_t ports[RPC_MAX_DEPTH];   /* target of each call in flight */
+  uint64_t deadlines[RPC_MAX_DEPTH];  /* CLOCK_MONOTONIC ms; 0 = idle */
+  bool signalled[RPC_MAX_DEPTH];      /* watchdog already interrupted it */
+  uint64_t seq[RPC_MAX_DEPTH];        /* per-bracket generation (ABA guard) */
+  unsigned depth;
+  unsigned overflow;        /* begins past RPC_MAX_DEPTH (unreachable
+			       in practice; counted so ends stay paired) */
 };
+
+/* Largest usable timeout: seconds*1000 must leave now_ms() headroom
+   in a uint64 (a wrapped deadline reads as instantly overdue and
+   every RPC would fail ETIMEDOUT).  2^62 ms is ~146M years; any
+   value above needs no finer bound. */
+#define RPC_TIMEOUT_MAX_MS ((UINT64_C (1) << 62))
 
 static struct rpc_slot rpc_slots[RPC_WATCHDOG_MAX];
 static pthread_mutex_t rpc_slots_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local struct rpc_slot *rpc_my_slot;
 static atomic_ulong rpc_next_slot;
+static atomic_ullong rpc_next_seq;
 static atomic_bool rpc_watchdog_failed;
 static atomic_bool rpc_watchdog_started;
 
 /* Configured timeout in milliseconds (0 = disabled).  Written once
-   by layer_set_timeout from main.c before layer_open_* run. */
+   by layer_set_timeout from main.c before layer_open_* run.  The
+   long type asserts the millisecond clamp in layer_set_timeout
+   fits: RPC_TIMEOUT_MAX_MS needs 64 bits on a 32-bit port. */
 static atomic_ulong rpc_timeout_ms;
+_Static_assert (RPC_TIMEOUT_MAX_MS <= (uint64_t) ULONG_MAX,
+		"rpc_timeout_ms cannot hold the clamped timeout");
 
 static uint64_t
 now_ms (void)
@@ -136,87 +170,232 @@ rpc_begin (mach_port_t port)
       rpc_my_slot = s;
     }
   pthread_mutex_lock (&rpc_slots_lock);
-  s->port = port;
-  s->deadline_ms = now_ms () + t;
-  s->depth++;
+  if (s->depth < RPC_MAX_DEPTH)
+    {
+      s->ports[s->depth] = port;
+      s->deadlines[s->depth] = now_ms () + t;
+      s->signalled[s->depth] = false;
+      /* Fresh generation per bracket: distinguishes a reused
+	 level (same slot, same depth, same port) from the bracket
+	 a watchdog job was collected for, so a stale job cannot
+	 interrupt, or un-mark, a younger bracket. */
+      s->seq[s->depth] = atomic_fetch_add (&rpc_next_seq, 1) + 1;
+      s->depth++;
+      /* Hold a send right on PORT for the bracket's lifetime: the
+	 watchdog interrupts s->ports[depth] by name, and a name
+	 whose object was dropped mid-call could already name a
+	 different port.  The caller holds its own right across the
+	 call, so taking ours here cannot race a recycle. */
+      port_retain (port);
+    }
+  else
+    s->overflow++;
   pthread_mutex_unlock (&rpc_slots_lock);
 }
 
 /* Close one bracket on the RAW stub return ERR: drop one nesting
-   level, report ETIMEDOUT for a watchdog interruption (EINTR with
-   the deadline passed; the layer cancelled server-side and our stub
-   returned EINTR), and map everything else through layer_err. */
+   level, report ETIMEDOUT when the watchdog interrupted this
+   bracket (signalled, and the layer cancelled server-side so our
+   stub returned EINTR), and map everything else through layer_err.
+   Two raw codes keep their identity through the mapping because a
+   caller keys on them: plain EINTR (above) and MIG_BAD_ID, which
+   layer_utimens' pre-file_utimens fallback depends on.  Callers
+   must not apply layer_err to the result again (it would fold
+   ETIMEDOUT and MIG_BAD_ID back to EIO). */
 static error_t
 rpc_end (error_t err)
 {
-  unsigned long t = atomic_load (&rpc_timeout_ms);
   struct rpc_slot *s = rpc_my_slot;
   bool timed_out = false;
-  if (t && s)
+  mach_port_t done_port = MACH_PORT_NULL;
+  /* Unwind whenever a bracket was opened, even if the timeout has
+     since been disarmed (watchdog-start failure stores 0 after
+     arming): skipping the pop here would leak the send right taken
+     in rpc_begin and strand the level open for this thread. */
+  if (s)
     {
       pthread_mutex_lock (&rpc_slots_lock);
-      /* Read the deadline BEFORE clearing it at depth zero. */
-      timed_out = (err == EINTR && s->deadline_ms != 0
-		   && now_ms () >= s->deadline_ms);
-      if (s->depth > 0 && --s->depth == 0)
+      if (s->overflow > 0)
+	s->overflow--;
+      else if (s->depth > 0)
 	{
-	  s->deadline_ms = 0;
-	  s->port = MACH_PORT_NULL;
+	  unsigned lvl = s->depth - 1;
+	  /* Attribution reads the signalled flag, not the clock: an
+	     EINTR arriving after the deadline but not caused by our
+	     interrupt is the client's, not a timeout. */
+	  timed_out = err == EINTR && s->signalled[lvl];
+	  done_port = s->ports[lvl];
+	  s->ports[lvl] = MACH_PORT_NULL;
+	  s->deadlines[lvl] = 0;
+	  s->signalled[lvl] = false;
+	  s->depth--;
 	}
       pthread_mutex_unlock (&rpc_slots_lock);
+      port_drop (done_port);
     }
+  /* MIG_BAD_ID must pass through unmapped: layer_utimens'
+     fallback for pre-file_utimens filesystems keys on it, and
+     layer_err would fold it to EIO, silently killing the fallback
+     (a regression from making rpc_end the mapping point). */
+  if (err == MIG_BAD_ID)
+    return err;
   return timed_out ? ETIMEDOUT : layer_err (err);
+}
+
+/* One detached thread per overdue deadline: sends a single
+   interrupt_operation and exits.  The RPC to a wedged server may
+   itself block (a libports server queues the cancels before
+   replying, and its cancel batch can wait on its own threads), so
+   it must not run on the watchdog thread: one unresponsive server
+   would otherwise stop every other slot from being signalled.
+   The thread arrives holding its own send right on the target
+   (taken under rpc_slots_lock at spawn, dropped at exit), so the
+   name stays valid however the caller's layer object fares.
+   The spawn path in rpc_watchdog rechecks under rpc_slots_lock
+   that the collected bracket is still open (same slot and level,
+   same port, same generation, still signalled) before creating
+   the thread, and drops the job instead when it has closed: a
+   call that returned between collection and spawn must not take
+   an interrupt meant for its finished bracket, and the same port
+   may meanwhile carry a fresh call whose own deadline has not
+   passed.  The thread itself does no lock of its own. */
+struct rpc_signal_arg { mach_port_t port; unsigned slot; unsigned lvl; uint64_t seq; };
+
+static void *
+rpc_signaller (void *arg)
+{
+  struct rpc_signal_arg *a = arg;
+  mach_port_t port = a->port;
+  free (a);
+  /* The timeout arg is unused by libports servers (all current
+     RPCs on the object are cancelled); pass 0.  The return is
+     ignored.  Known limit (measured): a server whose demuxer
+     thread is itself blocked in the wedged handler may not
+     process the interrupt either (libnetfs dispatch); the bound
+     is best-effort against servers that dispatch interrupt on a
+     free thread, which is the common libdiskfs/ext2fs shape. */
+  interrupt_operation (port, 0);
+  port_drop (port);
+  return NULL;
 }
 
 static void *
 rpc_watchdog (void *arg)
 {
   (void) arg;
+  /* Jobs are watchdog-thread scratch only; keep the 1024-entry
+     array off the (small, default-stack) thread stack. */
+  static struct rpc_signal_arg jobs[RPC_WATCHDOG_MAX];
   for (;;)
     {
       struct timespec pause = { 0, 50 * 1000 * 1000 }; /* 50 ms */
-      mach_port_t targets[RPC_WATCHDOG_MAX];
-      unsigned ntargets = 0;
+      unsigned njobs = 0;
       uint64_t now;
       nanosleep (&pause, NULL);
       now = now_ms ();
+      /* Collect under the lock (no allocation, no thread creation);
+	 spawn outside it below. */
       pthread_mutex_lock (&rpc_slots_lock);
       for (unsigned i = 0; i < RPC_WATCHDOG_MAX; i++)
 	{
 	  struct rpc_slot *s = &rpc_slots[i];
-	  if (s->deadline_ms && now >= s->deadline_ms
-	      && MACH_PORT_VALID (s->port))
-	    targets[ntargets++] = s->port;
+	  if (s->depth > 0)
+	    {
+	      unsigned lvl = s->depth - 1;
+	      if (s->deadlines[lvl] && !s->signalled[lvl]
+		  && now >= s->deadlines[lvl]
+		  && MACH_PORT_VALID (s->ports[lvl]))
+		{
+		  /* Mark before spawning: exactly one interrupt per
+		     bracket, however long the call then takes to
+		     return to rpc_end.  A wedged layer therefore
+		     sees one interrupt per timed-out call, not one
+		     every 50 ms. */
+		  s->signalled[lvl] = true;
+		  jobs[njobs].port = s->ports[lvl];
+		  jobs[njobs].slot = i;
+		  jobs[njobs].lvl = lvl;
+		  jobs[njobs].seq = s->seq[lvl];
+		  njobs++;
+		  /* Hold a send right for the signaller thread. */
+		  port_retain (jobs[njobs - 1].port);
+		}
+	    }
 	}
       pthread_mutex_unlock (&rpc_slots_lock);
-      /* Interrupt outside the lock: the RPC to a wedged server may
-	 itself block (a libports server queues the cancels before
-	 replying, and its cancel batch can wait on its own threads). */
-      for (unsigned i = 0; i < ntargets; i++)
+      for (unsigned i = 0; i < njobs; i++)
 	{
-	  /* The timeout arg is unused by libports servers (all
-	     current RPCs on the object are cancelled); pass 0.  The
-	     return is ignored.  Known limit (measured): a server
-	     whose demuxer thread is itself blocked in the wedged
-	     handler may not process the interrupt either (libnetfs
-	     dispatch), and our own call then blocks the watchdog
-	     until it answers; the bound is best-effort against
-	     servers that dispatch interrupt on a free thread, which
-	     is the common libdiskfs/ext2fs shape. */
-	  interrupt_operation (targets[i], 0);
+	  struct rpc_signal_arg *a = malloc (sizeof *a);
+	  pthread_t th;
+	  bool spawned = false, live;
+	  /* The bracket may have closed while the previous jobs
+	     were spawned (its call returned just past the
+	     deadline).  Recheck under the lock: only interrupt
+	     the exact bracket collected (slot, level, port and
+	     generation all match, still marked signalled).  The
+	     generation check matters: a level closed and reused
+	     by a fresh bracket at the same depth with the same
+	     port, which has itself since been marked signalled,
+	     would otherwise pass a port+flag recheck and take
+	     the stale job's interrupt (or lose its own to the
+	     stale job's spawn-failure un-mark). */
+	  pthread_mutex_lock (&rpc_slots_lock);
+	  {
+	    struct rpc_slot *s = &rpc_slots[jobs[i].slot];
+	    live = atomic_load (&rpc_timeout_ms) != 0
+	      && s->depth > jobs[i].lvl
+	      && s->ports[jobs[i].lvl] == jobs[i].port
+	      && s->seq[jobs[i].lvl] == jobs[i].seq
+	      && s->signalled[jobs[i].lvl];
+	  }
+	  pthread_mutex_unlock (&rpc_slots_lock);
+	  if (!live)
+	    {
+	      free (a);
+	      port_drop (jobs[i].port);
+	      continue;
+	    }
+	  if (a)
+	    {
+	      *a = jobs[i];
+	      spawned = pthread_create (&th, NULL, rpc_signaller, a) == 0;
+	    }
+	  if (spawned)
+	    pthread_detach (th);
+	  else
+	    {
+	      /* Spawn failed: un-mark so the next tick retries
+		 instead of losing this bracket's one interrupt.
+		 Only un-mark the exact bracket collected (same
+		 generation); the level may have closed and been
+		 reused meanwhile. */
+	      free (a);
+	      port_drop (jobs[i].port);
+	      pthread_mutex_lock (&rpc_slots_lock);
+	      struct rpc_slot *s = &rpc_slots[jobs[i].slot];
+	      if (s->depth > jobs[i].lvl
+		  && s->ports[jobs[i].lvl] == jobs[i].port
+		  && s->seq[jobs[i].lvl] == jobs[i].seq)
+		s->signalled[jobs[i].lvl] = false;
+	      pthread_mutex_unlock (&rpc_slots_lock);
+	    }
 	}
     }
   return NULL;
 }
 
 void
-layer_set_timeout (unsigned long seconds)
+layer_set_timeout (unsigned long long seconds)
 {
   if (!seconds)
     return;
   if (atomic_exchange (&rpc_watchdog_started, true))
     return;                 /* already armed; ignore later calls */
-  atomic_store (&rpc_timeout_ms, seconds * 1000UL);
+  {
+    uint64_t ms = seconds > RPC_TIMEOUT_MAX_MS / 1000ULL
+      ? RPC_TIMEOUT_MAX_MS : (uint64_t) seconds * 1000;
+    atomic_store (&rpc_timeout_ms, (unsigned long) ms);
+  }
   pthread_t th;
   if (pthread_create (&th, NULL, rpc_watchdog, NULL) == 0)
     pthread_detach (th);
@@ -259,6 +438,17 @@ port_drop (mach_port_t port)
 {
   if (MACH_PORT_VALID (port))
     mach_port_deallocate (mach_task_self (), port);
+}
+
+/* Take one more send right on PORT (no-op for NULL).  The watchdog
+   code retains ports it names across threads and brackets; pair
+   with port_drop. */
+static void
+port_retain (mach_port_t port)
+{
+  if (MACH_PORT_VALID (port))
+    mach_port_mod_refs (mach_task_self (), port,
+			MACH_PORT_RIGHT_SEND, 1);
 }
 
 static error_t
@@ -554,7 +744,7 @@ layer_ancestry (const struct layer_obj *obj, struct layer_id **out, size_t *n)
   io_statbuf_t st;
   error_t err;
 
-  mach_port_mod_refs (mach_task_self (), cur, MACH_PORT_RIGHT_SEND, 1);
+  port_retain (cur);
   for (;;)
     {
       err = stat_port (cur, &st);
@@ -606,8 +796,7 @@ layer_ancestry (const struct layer_obj *obj, struct layer_id **out, size_t *n)
 void
 layer_ref (struct layer_obj *obj)
 {
-  mach_port_mod_refs (mach_task_self (), obj->handle,
-		      MACH_PORT_RIGHT_SEND, 1);
+  port_retain (obj->handle);
 }
 
 void

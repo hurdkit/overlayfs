@@ -141,6 +141,7 @@ fsys_reply_U.h: mig-mutate.h
 check: tests/check tests/crash
 	tests/check
 	tests/crash
+	@grep -q 'if (err == MIG_BAD_ID)' layer_hurd.c && grep -A1 'if (err == MIG_BAD_ID)' layer_hurd.c | grep -q 'return err;' && echo "rpc_end MIG_BAD_ID passthrough: ok" || { echo "rpc_end MIG_BAD_ID passthrough MISSING (layer_utimens fallback dead)"; exit 1; }
 ifdef HURD
 	./check-upstream.sh "$(HURD)"
 endif

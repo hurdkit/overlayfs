@@ -111,7 +111,7 @@ settrans -a MOUNTPOINT /hurd/overlayfs --lowerdir=DIR[:DIR...] \
 | `--lowerdir=DIR[:DIR...]` | The lower directories. The leftmost is on top. Write a `:` inside a name as `\:`. At most 250. Required. |
 | `--upperdir=DIR` | The upper directory, on top of every lower. It takes every change. Needs `--workdir`. |
 | `--workdir=DIR` | A directory on the same filesystem as the upper directory and outside it. The translator builds new directories there before it moves them into place, and keeps a small record there while an operation that cannot be done in one step is under way. Use one work directory per upper directory, and leave its contents alone. |
-| `--layer-timeout=SECONDS` | Bound each RPC into a layer to SECONDS; a handler still inside its RPC past the bound is cancelled and the call fails `ETIMEDOUT`. 0 (default) = no bound. |
+| `--layer-timeout=SECONDS` | Bound each RPC into a layer to SECONDS; a handler still inside its RPC past the bound is interrupted server-side and the call fails `ETIMEDOUT` (best-effort; a server that cannot dispatch the interrupt stays wedged). 0 (default) = no bound. |
 
 Run the translator as root. It acts on the layers with its own identity
 and checks each caller against the merged view itself, so only as root can
@@ -349,12 +349,14 @@ Not the same as Linux:
   types, so only its character devices cost that.
 - **A layer that stops answering** blocks the calls that need it, unless
   `--layer-timeout=SECONDS` is given: each RPC into a layer is then
-  bounded, and a handler still inside its RPC past the bound is
-  cancelled and the call fails `ETIMEDOUT` (a lookup reports `EIO`
-  through the usual probe-error path). Dead translators already fail
-  `EIO` at once, with or without the bound, and the overlay can still be
-  unmounted. A name in a merged directory then fails too, because the
-  translator never shows a merge with a layer missing.
+  bounded by a watchdog that interrupts the layer server-side past
+  the bound, and the call fails `ETIMEDOUT` (a lookup reports `EIO`
+  through the usual probe-error path). Best-effort: a server that
+  cannot dispatch the interrupt while wedged stays wedged. Dead
+  translators already fail `EIO` at once, with or without the bound,
+  and the overlay can still be unmounted. A name in a merged
+  directory then fails too, because the translator never shows a
+  merge with a layer missing.
 - **Access times.** The translator reads with `O_NOATIME` and never sets a
   time. ext2fs itself updates a directory's access time when a name is
   looked up in it, by its relatime rule, and the translator cannot prevent

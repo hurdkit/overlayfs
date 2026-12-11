@@ -317,12 +317,14 @@ error_t layer_mkdir (struct mut *m, struct upper_obj *dir, const char *name,
 
 /* Bound every RPC into a layer to SECONDS (0 = no bound, the
    default).  layer_hurd.c brackets each MIG call with a per-thread
-   deadline and a watchdog thread cancels handlers that overrun;
-   the cancelled call reports ETIMEDOUT.  Set once from main.c
-   before the layers are opened.  layer_timeout_failed reports a
-   watchdog that could not be started (the mount still proceeds
-   unbounded, with a warning).  */
-void layer_set_timeout (unsigned long seconds);
+   deadline and a watchdog thread interrupts handlers that overrun
+   server-side with interrupt_operation; the interrupted call
+   reports ETIMEDOUT.  Best-effort: a server that cannot dispatch
+   the interrupt while wedged stays wedged (measured).  Set once
+   from main.c before the layers are opened.  layer_timeout_failed
+   reports a watchdog that could not be started (the mount still
+   proceeds unbounded, with a warning).  */
+void layer_set_timeout (unsigned long long seconds);
 bool layer_timeout_failed (void);
 
 /* ---- Fault hook ---- */

@@ -30,6 +30,7 @@
 #include <error.h>
 #include <fcntl.h>
 #include <hurd.h>
+#include <limits.h>
 #include <malloc.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -87,6 +88,42 @@ static const struct argp_option options[] =
   { 0 }
 };
 
+/* Parse a non-negative decimal option value.  Rejects empty,
+   signed, overflowing, and trailing-junk input; LIMIT is the
+   inclusive maximum the caller needs to keep its later multiply
+   exact.  FAILMSG is the full failure text. */
+static uint64_t
+parse_count (const char *arg, uint64_t limit, const char *failmsg,
+	     struct argp_state *state)
+{
+  char *end;
+  unsigned long long v;
+
+  errno = 0;
+  v = strtoull (arg, &end, 10);
+  if (errno || *arg == '\0' || *arg == '-' || *arg == '+'
+      || *end != '\0' || v > limit)
+    argp_failure (state, 1, 0, "%s", failmsg);
+  return v;
+}
+
+/* Parse a numeric option exactly once, storing into *VALUE.
+   GIVEN is the already-given flag for the option; on entry it is
+   false, and this sets it.  NAME is the bare option name for the
+   given-twice diagnostic. */
+static void
+parse_numeric_option (const char *arg, uint64_t limit, const char *name,
+		      const char *failmsg, bool *given,
+		      uint64_t *value,
+		      struct argp_state *state)
+{
+  uint64_t v = parse_count (arg, limit, failmsg, state);
+  if (*given)
+    argp_failure (state, 1, 0, "--%s given twice", name);
+  *value = v;
+  *given = true;
+}
+
 /* The options as given, for fsysopts.  */
 static char *opt_lower, *opt_upper, *opt_work;
 static int opt_upper_port = -1, opt_work_port = -1;
@@ -94,6 +131,7 @@ static char *opt_upper_under, *opt_work_under;
 static uint64_t opt_upper_quota, opt_work_quota;
 static bool opt_upper_quota_given, opt_work_quota_given;
 static bool opt_layer_timeout_given;
+static uint64_t opt_layer_timeout;
 
 static char *lower_paths[OVL_MAX_LOWER];
 static unsigned n_lower_paths;
@@ -181,55 +219,25 @@ parse_opt (int key, char *arg, struct argp_state *state)
       opt_work_under = arg;
       return 0;
     case OPT_UPPER_QUOTA:
-      {
-	char *end;
-	unsigned long long v;
-	errno = 0;
-	v = strtoull (arg, &end, 10);
-	/* strtoull wraps or saturates on overflow and accepts a sign,
-	   so errno and an explicit leading-sign check are both needed;
-	   the limit check keeps the KiB-to-bytes multiply exact. */
-	if (errno || *arg == '\0' || *arg == '-' || *arg == '+'
-	    || *end != '\0' || v > (UINT64_MAX / 1024))
-	  argp_failure (state, 1, 0, "--upperdir-quota must be a KiB count");
-	if (opt_upper_quota_given)
-	  argp_failure (state, 1, 0, "--upperdir-quota given twice");
-	opt_upper_quota = v;
-	opt_upper_quota_given = true;
-      }
+      /* The limit keeps the KiB-to-bytes multiply exact. */
+      parse_numeric_option (arg, UINT64_MAX / 1024, "upperdir-quota",
+			    "--upperdir-quota must be a KiB count",
+			    &opt_upper_quota_given, &opt_upper_quota, state);
       return 0;
     case OPT_WORK_QUOTA:
-      {
-	char *end;
-	unsigned long long v;
-	errno = 0;
-	v = strtoull (arg, &end, 10);
-	/* See OPT_UPPER_QUOTA: overflow must not wrap to a small limit. */
-	if (errno || *arg == '\0' || *arg == '-' || *arg == '+'
-	    || *end != '\0' || v > (UINT64_MAX / 1024))
-	  argp_failure (state, 1, 0, "--workdir-quota must be a KiB count");
-	if (opt_work_quota_given)
-	  argp_failure (state, 1, 0, "--workdir-quota given twice");
-	opt_work_quota = v;
-	opt_work_quota_given = true;
-      }
+      parse_numeric_option (arg, UINT64_MAX / 1024, "workdir-quota",
+			    "--workdir-quota must be a KiB count",
+			    &opt_work_quota_given, &opt_work_quota, state);
       return 0;
     case OPT_LAYER_TIMEOUT:
-      {
-	char *end;
-	unsigned long v;
-	errno = 0;
-	v = strtoul (arg, &end, 10);
-	/* Bound the value so seconds*1000 in layer_hurd.c cannot wrap
-	   to a small (or zero) deadline from a huge count. */
-	if (errno || *arg == '\0' || *arg == '-' || *arg == '+'
-	    || *end != '\0' || v > (ULONG_MAX / 1000))
-	  argp_failure (state, 1, 0, "--layer-timeout must be a seconds count");
-	if (opt_layer_timeout_given)
-	  argp_failure (state, 1, 0, "--layer-timeout given twice");
-	ovl_config.layer_timeout_sec = v;
-	opt_layer_timeout_given = true;
-      }
+      /* The limit keeps seconds*1000 in layer_hurd.c exact; the
+	 value is also stored in ovl_config (uint64) and applied at
+	 layer_set_timeout, which clamps to 2^62 ms for the deadline
+	 arithmetic regardless. */
+      parse_numeric_option (arg, ULONG_MAX / 1000ULL, "layer-timeout",
+			    "--layer-timeout must be a seconds count",
+			    &opt_layer_timeout_given, &opt_layer_timeout, state);
+      ovl_config.layer_timeout_sec = opt_layer_timeout;
       return 0;
     case ARGP_KEY_ARG:
       argp_failure (state, 1, 0, "unexpected argument '%s'", arg);
@@ -282,6 +290,18 @@ append_opt (char **argz, size_t *argz_len, const char *name, const char *value)
   return err;
 }
 
+/* Append "--NAME=VALUE" for a numeric option, when GIVEN. */
+static error_t
+append_numeric_opt (char **argz, size_t *argz_len, const char *name,
+		    bool given, uint64_t value)
+{
+  if (!given)
+    return 0;
+  char buf[32];
+  snprintf (buf, sizeof buf, "%llu", (unsigned long long) value);
+  return append_opt (argz, argz_len, name, buf);
+}
+
 error_t
 netfs_append_args (char **argz, size_t *argz_len)
 {
@@ -304,26 +324,15 @@ netfs_append_args (char **argz, size_t *argz_len)
     err = append_opt (argz, argz_len, "upperdir-under", opt_upper_under);
   if (!err && opt_work_under)
     err = append_opt (argz, argz_len, "workdir-under", opt_work_under);
-  if (!err && opt_upper_quota_given)
-    {
-      char buf[32];
-      snprintf (buf, sizeof buf, "%llu",
-		(unsigned long long) opt_upper_quota);
-      err = append_opt (argz, argz_len, "upperdir-quota", buf);
-    }
-  if (!err && opt_work_quota_given)
-    {
-      char buf[32];
-      snprintf (buf, sizeof buf, "%llu",
-		(unsigned long long) opt_work_quota);
-      err = append_opt (argz, argz_len, "workdir-quota", buf);
-    }
-  if (!err && opt_layer_timeout_given)
-    {
-      char buf[32];
-      snprintf (buf, sizeof buf, "%lu", ovl_config.layer_timeout_sec);
-      err = append_opt (argz, argz_len, "layer-timeout", buf);
-    }
+  if (!err)
+    err = append_numeric_opt (argz, argz_len, "upperdir-quota",
+			      opt_upper_quota_given, opt_upper_quota);
+  if (!err)
+    err = append_numeric_opt (argz, argz_len, "workdir-quota",
+			      opt_work_quota_given, opt_work_quota);
+  if (!err)
+    err = append_numeric_opt (argz, argz_len, "layer-timeout",
+			      opt_layer_timeout_given, opt_layer_timeout);
   (void) opt_upper_port;
   (void) opt_work_port;
   return err;
@@ -473,9 +482,9 @@ main (int argc, char **argv)
 
   argp_parse (&argp, argc, argv, 0, 0, 0);
 
-  /* Bound layer RPCs before any layer is opened (mount-time
-     lookups get the same bound).  0/omitted leaves the watchdog
-     off entirely. */
+  /* Bound layer RPCs before any layer is opened.  0/omitted
+     leaves the watchdog off entirely.  Mount-time name
+     resolution is not bracketed (see layer_hurd.c). */
   if (ovl_config.layer_timeout_sec)
     {
       layer_set_timeout (ovl_config.layer_timeout_sec);

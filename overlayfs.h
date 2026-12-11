@@ -249,9 +249,9 @@ struct ovl_config
   uint64_t upper_quota_kib;
   uint64_t work_quota_kib;
   /* Per-RPC layer timeout in seconds (--layer-timeout; 0 = none,
-     the default).  A hung layer RPC is cancelled and reported
-     ETIMEDOUT; see layer_hurd.c. */
-  unsigned long layer_timeout_sec;
+     the default).  A hung layer RPC is interrupted server-side
+     and reported ETIMEDOUT, best-effort; see layer_hurd.c. */
+  uint64_t layer_timeout_sec;
 };
 extern struct ovl_config ovl_config;
 
