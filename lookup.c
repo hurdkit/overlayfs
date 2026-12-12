@@ -35,6 +35,23 @@
 static __thread struct node *stat_from_probe;
 static __thread uint64_t stat_from_probe_seq;
 
+/* This request's dir_lookup carried O_NOTRANS (raw intent: a layer
+   client nested under us, whose upper/work ports terminate here).
+   libnetfs publishes the serving request's flags in a thread-local
+   (netfs_lookup_flags, set around netfs_attempt_lookup) because
+   this hook's signature has no flags parameter.  Raw lookups must
+   see whiteout entries themselves: merged semantics answer ENOENT
+   for a whiteout, but a nested overlay's layer_probe classifies
+   entries by their raw stat, and its txn machinery creates
+   whiteouts by linking them -- answering ENOENT wedges it
+   read-only at mount (selftest "stat as one") and breaks every
+   runtime whiteout.  Non-raw requests are unaffected.  */
+static int
+ovl_lookup_raw (void)
+{
+  return (netfs_lookup_flags () & O_NOTRANS) != 0;
+}
+
 error_t
 netfs_validate_stat (struct node *np, struct iouser *cred)
 {
@@ -64,7 +81,13 @@ netfs_attempt_lookup (struct iouser *user, struct node *dir,
   uint64_t seq = node_change_seq ();
   struct ovl_stat st;
   struct merge m;
+  /* Raw-mode retained upper whiteout (see ovl_lookup_raw above):
+     function scope so synthesis after the scan can use it. */
+  struct probe raw_wh;
+  bool have_raw_wh = false;
   error_t err;
+
+  memset (&raw_wh, 0, sizeof raw_wh);
 
   OVL_COUNT (lookup_components);
   *out = NULL;
@@ -115,6 +138,11 @@ netfs_attempt_lookup (struct iouser *user, struct node *dir,
     char whname[OVL_NAME_MAX + 1];
     bool want_wh = false;
     size_t tlen;
+    /* Raw mode: first upper whiteout probe, retained for synthesis
+       below when the merge answers negative.  Only the upper layer
+       can hold our whiteouts (layer_probe classifies whiteouts
+       only there); a lower chrdev 0:0 is a real device and merges
+       normally. */
     if (!merge_wh_target (name, len, &tlen) && len + 4 <= OVL_NAME_MAX)
       {
         memcpy (whname, ".wh.", 4);
@@ -126,6 +154,23 @@ netfs_attempt_lookup (struct iouser *user, struct node *dir,
       {
         struct probe p;
         layer_probe (node_layer_dir (dir, i), name, i + 1 < n, &p);
+        /* Raw mode: remember the first upper whiteout at NAME
+           (chrdev entry itself, not a sibling OCI marker) with its
+           object retained, for synthesis below.  The ordinary
+           probe drops whiteout objects; re-probe raw to keep one. */
+        if (ovl_lookup_raw () && !have_raw_wh && p.kind == PR_WHITEOUT)
+          {
+            layer_probe_raw (node_layer_dir (dir, i), name, false, &raw_wh);
+            if (raw_wh.kind == PR_WHITEOUT && raw_wh.obj.handle)
+              have_raw_wh = true;
+            else
+              {
+                if (raw_wh.kind == PR_NONDIR || raw_wh.kind == PR_DIR
+                    || raw_wh.kind == PR_WHITEOUT)
+                  layer_put (&raw_wh.obj);
+                memset (&raw_wh, 0, sizeof raw_wh);
+              }
+          }
         if (want_wh && p.kind != PR_ERROR)
           {
             /* Probe the marker in this layer even when the name is
@@ -169,6 +214,28 @@ netfs_attempt_lookup (struct iouser *user, struct node *dir,
       }
   }
 
+  if (m.kind == V_NEGATIVE && have_raw_wh)
+    {
+      /* Raw lookup over an upper whiteout: hand back a node for
+         the whiteout object itself (stat chrdev 0:0) instead of
+         ENOENT.  The merge answered negative, which is correct
+         for merged clients; the raw client (a nested overlay's
+         layer machinery) classifies by stat and must see the
+         entry.  node_get consumes m.top on success and
+         merge_release puts it on failure, so ownership moves. */
+      m.kind = V_NONDIR;
+      m.top = raw_wh;
+      m.top.kind = PR_NONDIR;
+      raw_wh.obj.handle = 0;
+      have_raw_wh = false;
+    }
+  if (have_raw_wh)
+    {
+      /* The merge found a real object at this name; the retained
+         whiteout is not what gets returned.  Drop it. */
+      layer_put (&raw_wh.obj);
+      have_raw_wh = false;
+    }
   if (m.kind == V_NEGATIVE)
     err = ENOENT;
   else if (m.kind == V_ERROR)

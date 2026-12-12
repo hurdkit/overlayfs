@@ -156,6 +156,11 @@ struct slot
      in the lower stack whites it out.  A probe error counts as yes, so
      the overlay never exposes a lower name it could not check.  */
   bool lower_positive;
+  /* A lower layer holds a whiteout or OCI marker for the name (so
+     the lower stack is negative by hiding, not by absence).  Only
+     slot_probe sets this; plans that must tell "nothing below"
+     from "hidden below" (plan_unlink's whiteout removal) read it. */
+  bool lower_hidden;
   enum verdict_kind visible;  /* V_NEGATIVE, V_NONDIR or V_DIR */
   struct ovl_stat st;         /* of the visible object */
 

@@ -861,11 +861,23 @@ layer_probe_impl (const struct layer_obj *dir, const char *name,
         && memcmp (argz, whiteout_rec, len) == 0;
       free (argz);
       if (is_whiteout)
-        {
-          port_drop (port);
-          out->kind = PR_WHITEOUT;
-          return;
-        }
+	{
+	  /* Raw probes keep the object: a layer client nested under
+	     this overlay (its upper/dir ports are ours) must be able
+	     to hold and stat the whiteout inode itself.  Merged
+	     probes drop it (the merge answers negative from the
+	     kind alone).  Callers that probe raw must layer_put a
+	     retained whiteout exactly like any other object. */
+	  if (raw)
+	    {
+	      out->obj.handle = port;
+	      out->obj.layer = dir->layer;
+	    }
+	  else
+	    port_drop (port);
+	  out->kind = PR_WHITEOUT;
+	  return;
+	}
     }
 
   /* An OCI ".wh.<target>" entry is a whiteout of <target> in any
@@ -1301,10 +1313,30 @@ layer_set_translator (struct upper_obj *obj, const char *argz,
     return err;
   OVL_COUNT (rpc_other);
   rpc_begin (obj->o.handle);
-  return rpc_end (file_set_translator (obj->o.handle, FS_TRANS_SET, 0, 0,
-					 (char *) argz, argz_len,
-					 MACH_PORT_NULL,
-					 MACH_MSG_TYPE_COPY_SEND));
+  /* Plain FS_TRANS_SET first: on a libdiskfs layer the shortcut
+     installs the record AND sets the chrdev mode, which is how a
+     whiteout stats as chrdev 0:0 (measured: FORCE-only leaves the
+     mode regular and the selftest's whiteout probe fails).
+     Through an overlayfs parent the shortcut instead routes
+     chrdev records to netfs_attempt_mkdev, which refuses 0:0
+     with EPERM (the whiteout guard) and the mount dies in
+     txn_mount -- retry with FS_TRANS_FORCE then, which skips the
+     shortcut and lands on the passive-record path (the parent's
+     own plain set_record then sets the mode on the real fs). */
+  err = rpc_end (file_set_translator (obj->o.handle, FS_TRANS_SET, 0, 0,
+				       (char *) argz, argz_len,
+				       MACH_PORT_NULL,
+				       MACH_MSG_TYPE_COPY_SEND));
+  if (err == EPERM)
+    {
+      rpc_begin (obj->o.handle);
+      err = rpc_end (file_set_translator (obj->o.handle,
+					  FS_TRANS_SET | FS_TRANS_FORCE, 0, 0,
+					  (char *) argz, argz_len,
+					  MACH_PORT_NULL,
+					  MACH_MSG_TYPE_COPY_SEND));
+    }
+  return err;
 }
 
 error_t

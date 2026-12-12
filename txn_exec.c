@@ -182,6 +182,8 @@ slot_probe (const struct layer_obj *layers, unsigned n, bool have_upper,
             else if (wp.kind != PR_ABSENT)
               layer_put (&wp.obj);
           }
+        if (p.kind == PR_WHITEOUT)
+          s->lower_hidden = true;
         if (!merge_feed (low, &p))
           break;
       }
@@ -614,7 +616,7 @@ guarded_look (struct txn_env *env, const struct guard_slot *slot,
   layer_probe_raw (&g->dir.o, slot->name, false, &p);
   if (p.kind == PR_ERROR)
     return p.err;
-  if (p.kind == PR_NONDIR || p.kind == PR_DIR)
+  if (p.kind == PR_NONDIR || p.kind == PR_DIR || p.kind == PR_WHITEOUT)
     layer_put (&p.obj);
   g->kind = p.kind;
   g->st = p.st;
@@ -1267,7 +1269,26 @@ selftest_steps (struct mut *m, struct txn_env *env, struct upper_obj *dir,
   EXPECT (*what, err != 0);
   *what = "renaming a directory over a whiteout must fail";
   err = layer_rename (m, dir, "d", dir, "w", false);
-  EXPECT (*what, err != 0 && KIND ("w") == PR_WHITEOUT && KIND ("d") == PR_DIR);
+  /* An overlayfs parent answers merged semantics here: the
+     whiteout name is negative, so the rename lands the directory
+     (and the whiteout is gone).  Raw filesystems refuse.  Either
+     steady state is one the txn plans handle (rename over a
+     whiteout removes it first, under guard); what must not
+     happen is a successful rename that loses one of the two. */
+  EXPECT (*what, (err != 0 && KIND ("w") == PR_WHITEOUT && KIND ("d") == PR_DIR)
+	  || (err == 0 && KIND ("w") == PR_DIR && KIND ("d") == PR_ABSENT));
+  if (!err)
+    {
+      /* Overlay-parent semantics landed the directory at "w";
+	 move it back so the steps below see the same shape.  The
+	 whiteout is gone either way; "w" is recreated below. */
+      err = layer_rename (m, dir, "w", dir, "d", true);
+      if (err)
+	goto out;
+      err = layer_link (m, dir, "w", &wh, LINK_EXCL);
+      if (err)
+	goto out;
+    }
   /* Upper and work are one filesystem, so a move between two
      directories here stands for the move between them; the upper
      directory itself is not touched.  */

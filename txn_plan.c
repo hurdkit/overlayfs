@@ -162,7 +162,23 @@ plan_unlink (const struct slot *s, struct plan *p)
 {
   plan_init (p);
   if (s->visible == V_NEGATIVE)
-    return ENOENT;
+    {
+      /* A whiteout over nothing below: removing the whiteout
+	 entry itself changes no merged view (the name was absent
+	 and stays absent), so allow it.  Layer clients nested
+	 under us unlink their own whiteouts this way (txn cleanup
+	 and recovery); answering ENOENT wedges them read-only.
+	 A whiteout over a lower file still answers ENOENT, as
+	 merged clients expect. */
+      if (s->upper == US_WHITEOUT && !s->marker_whiteout
+	  && !s->lower_positive && !s->lower_hidden)
+	{
+	  add_dir_name (p, ST_UNLINK, R_SRC_DIR, N_SRC, SV_NEW);
+	  add_commit (p);
+	  return plan_check (p);
+	}
+      return ENOENT;
+    }
   if (s->visible == V_DIR)
     return EISDIR;
 

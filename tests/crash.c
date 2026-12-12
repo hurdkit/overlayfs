@@ -764,6 +764,13 @@ expect (const struct run *r, const struct view *v0, struct view *vn)
   switch (r->op)
     {
     case OP_UNLINK:
+      /* Deliberate deviation: a chrdev whiteout over no lower entry
+	 unlinks successfully (removing the whiteout itself leaves
+	 the merged view unchanged).  Layer clients nested under an
+	 overlay unlink their own whiteouts this way; see
+	 plan_unlink.  Every other invisible name stays ENOENT. */
+      if (!src && r->U == U_WHITEOUT && r->L == L_NONE)
+	return 0;
       if (!src)
 	return ENOENT;
       if (src->kind == 'd')

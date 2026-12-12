@@ -425,9 +425,13 @@ link_source_ok (struct iouser *user, struct node *file)
   if (node_is_dir (file))
     return EPERM;
   node_lock (file);
-  /* A file that lost its last name cannot get a new one; only a
-     dir_mkfile node, which never had one, can.  */
-  if (file->nn->detached && !file->nn->fresh)
+  /* A file that lost its last name cannot get a new one -- unless
+     the inode still lives in upper and a port holds it: layer
+     clients nested under us rely on resurrecting exactly that
+     (a txn replaces a name with a whiteout, then links the held
+     file port back over it; raw ext2fs allows the re-link).
+     Detached with no upper object there is nothing to link. */
+  if (file->nn->detached && !file->nn->fresh && !node_upper (file))
     err = ENOENT;
   else
     err = node_refresh_stat (file);
@@ -598,8 +602,10 @@ one_slot (enum one_op op, struct iouser *user, struct node *dir,
   mut_lock_nodes (m, held, 3);
   if (op == ONE_LINK)
     {
-      /* Checked before, and again now that the node is locked.  */
-      if (file->nn->detached && !file->nn->fresh)
+      /* Checked before, and again now that the node is locked.
+	 Same rule as link_source_ok: detached is fatal only with
+	 no upper object to link. */
+      if (file->nn->detached && !file->nn->fresh && !node_upper (file))
 	err = ENOENT;
       args.src_obj = node_upper (file);
     }
