@@ -70,6 +70,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 struct mut { int unused; };
 static struct mut the_mut;
@@ -82,6 +83,46 @@ static int failures;
 static unsigned long n_runs, n_m1, n_m1_recovery, n_m2, n_m2_recovery,
   n_fail, n_after_fail;
 static const char *context = "";
+
+/* ---- run selection and progress ----
+   The full matrix is tens of thousands of setup/perform cycles
+   times an exponential M2 subset enumeration, so a single process
+   needs many minutes and shows nothing meanwhile (the failure mode
+   that made "make check" look hung).  Selection restricts the
+   matrix without touching the loops:
+
+     crash [--op NAME] [--U N] [--L N] [--U2 N] [--L2 N]
+           [--same-dir 0|1] [--skip-m2] [--skip-stale]
+           [--verbose|--quiet] [--list] [--timing]
+
+   Filters match against the enum values in op_names order and the
+   U/L slot enums below; unset filters match everything.  --list
+   prints each selected run as "op U L same U2 L2" and exits.
+   --timing prints wall time per op after its loop.  --verbose
+   prints one line per selected run before it runs.  The default
+   summary line is unchanged when nothing is filtered. */
+static const char *sel_op;
+static int sel_U = -1, sel_L = -1, sel_U2 = -1, sel_L2 = -1, sel_same = -1;
+static bool sel_skip_m2, sel_skip_stale, sel_verbose, sel_list, sel_timing;
+
+static double
+now_s (void)
+{
+  struct timespec ts;
+  clock_gettime (CLOCK_MONOTONIC, &ts);
+  return (double) ts.tv_sec + (double) ts.tv_nsec / 1e9;
+}
+
+static bool
+sel_match_int (const char *arg, int *out)
+{
+  char *end;
+  long v = strtol (arg, &end, 10);
+  if (end == arg || *end)
+    return false;
+  *out = (int) v;
+  return true;
+}
 
 static void
 fail (const char *fmt, ...)
@@ -523,6 +564,49 @@ static bool
 is_rename (const struct run *r)
 {
   return r->op == OP_RENAME || r->op == OP_RENAME_EXCL;
+}
+
+/* Selection predicate and driver shared by the matrix loops and
+   --list, so a listed run is exactly a run that would execute.
+   check_run/check_stale_guard are defined further below, after
+   the view machinery they drive. */
+static void check_run (const struct run *r);
+static void check_stale_guard (const struct run *r);
+
+static bool
+run_selected (const struct run *r)
+{
+  if (sel_op && strcmp (sel_op, op_names[r->op]))
+    return false;
+  if (sel_U >= 0 && r->U != sel_U)
+    return false;
+  if (sel_L >= 0 && r->L != sel_L)
+    return false;
+  if (is_rename (r))
+    {
+      if (sel_U2 >= 0 && r->U2 != sel_U2)
+	return false;
+      if (sel_L2 >= 0 && r->L2 != sel_L2)
+	return false;
+      if (sel_same >= 0 && (int) r->same_dir != sel_same)
+	return false;
+    }
+  else if (sel_U2 >= 0 || sel_L2 >= 0 || sel_same >= 0)
+    return false;
+  return true;
+}
+
+static void
+run_one (const struct run *r)
+{
+  if (sel_verbose && !sel_list)
+    fprintf (stderr, "run %s U=%d L=%d%s U2=%d L2=%d\n", op_names[r->op],
+	     r->U, r->L, is_rename (r) ? (r->same_dir ? " same-dir"
+						  : " cross-dir") : "",
+	     r->U2, r->L2);
+  check_run (r);
+  if (!sel_skip_stale)
+    check_stale_guard (r);
 }
 
 static const char *
@@ -1338,7 +1422,12 @@ check_run (const struct run *r)
 	}
 
       /* M2, with a rename between two directories whole or missing,
-	 then with each half of it kept or lost on its own.  */
+	 then with each half of it kept or lost on its own.  Skipped
+	 wholesale under --skip-m2: M1 and the injected-failure loops
+	 still cover recovery correctness, M2 adds only the unsynced
+	 subset enumeration. */
+      if (sel_skip_m2)
+	continue;
       for (int torn = 0; torn < 2; torn++)
 	{
 	  model_torn_renames = torn;
@@ -1680,34 +1769,140 @@ test_mount (void)
     fail ("recovery removed a file it did not make");
 }
 
-int
-main (void)
+static void
+usage (const char *prog)
 {
+  fprintf (stderr, "usage: %s [--op NAME] [--U N] [--L N] [--U2 N] "
+	   "[--L2 N] [--same-dir 0|1] [--skip-m2] [--skip-stale] "
+	   "[--verbose|--quiet] [--list] [--timing]\n"
+	   "ops: unlink rmdir create create-replace mkdir link "
+	   "link-replace copyup copyup-nodata copyup-detached rename "
+	   "rename-excl\n", prog);
+}
+
+int
+main (int argc, char **argv)
+{
+  /* Parse selection first: a bad filter must fail before any test
+     runs, not halfway through the matrix. */
+  for (int i = 1; i < argc; i++)
+    {
+      const char *a = argv[i];
+      if (!strcmp (a, "--skip-m2"))
+	sel_skip_m2 = true;
+      else if (!strcmp (a, "--skip-stale"))
+	sel_skip_stale = true;
+      else if (!strcmp (a, "--verbose"))
+	sel_verbose = true;
+      else if (!strcmp (a, "--quiet"))
+	sel_verbose = false;
+      else if (!strcmp (a, "--list"))
+	sel_list = true;
+      else if (!strcmp (a, "--timing"))
+	sel_timing = true;
+      else if (!strcmp (a, "--help") || !strcmp (a, "-h"))
+	{ usage (argv[0]); return 0; }
+      else if (!strcmp (a, "--op") && i + 1 < argc)
+	sel_op = argv[++i];
+      else if (!strcmp (a, "--U") && i + 1 < argc
+	       && sel_match_int (argv[++i], &sel_U))
+	;
+      else if (!strcmp (a, "--L") && i + 1 < argc
+	       && sel_match_int (argv[++i], &sel_L))
+	;
+      else if (!strcmp (a, "--U2") && i + 1 < argc
+	       && sel_match_int (argv[++i], &sel_U2))
+	;
+      else if (!strcmp (a, "--L2") && i + 1 < argc
+	       && sel_match_int (argv[++i], &sel_L2))
+	;
+      else if (!strcmp (a, "--same-dir") && i + 1 < argc
+	       && sel_match_int (argv[++i], &sel_same)
+	       && (sel_same == 0 || sel_same == 1))
+	;
+      else
+	{ fprintf (stderr, "crash: bad argument '%s'\n", a);
+	  usage (argv[0]); return 2; }
+    }
+  if (sel_op)
+    {
+      bool known = false;
+      for (int op = 0; op < OP_MAX; op++)
+	if (!strcmp (sel_op, op_names[op]))
+	  known = true;
+      if (!known)
+	{ fprintf (stderr, "crash: unknown --op '%s'\n", sel_op);
+	  usage (argv[0]); return 2; }
+    }
+
   test_guard_record ();
   test_quota_walk ();
   test_mount ();
 
-  for (int op = 0; op < OP_RENAME; op++)
-    for (int U = 0; U < U_MAX; U++)
-      for (int L = 0; L < L_MAX; L++)
-	{
-	  struct run r = { .op = op, .U = U, .L = L };
-	  check_run (&r);
-	  check_stale_guard (&r);
-	}
+  /* --list: enumerate the selected matrix without running it, so a
+     shard count or a single-run reproduction line is one command. */
+  if (sel_list)
+    {
+      for (int op = 0; op < OP_RENAME; op++)
+	for (int U = 0; U < U_MAX; U++)
+	  for (int L = 0; L < L_MAX; L++)
+	    {
+	      struct run r = { .op = op, .U = U, .L = L };
+	      if (run_selected (&r))
+		printf ("%s %d %d - - -\n", op_names[op], U, L);
+	    }
+      for (int op = OP_RENAME; op < OP_MAX; op++)
+	for (int same = 0; same < 2; same++)
+	  for (int U = 0; U < U_MAX; U++)
+	    for (int L = 0; L < L_MAX; L++)
+	      for (int U2 = 0; U2 < U_MAX; U2++)
+		for (int L2 = 0; L2 < L_MAX; L2++)
+		  {
+		    struct run r = { .op = op, .U = U, .L = L,
+				     .U2 = U2, .L2 = L2,
+				     .same_dir = same };
+		    if (run_selected (&r))
+		      printf ("%s %d %d %d %d %d\n", op_names[op], U, L,
+			      same, U2, L2);
+		  }
+      return 0;
+    }
 
-  for (int op = OP_RENAME; op < OP_MAX; op++)
-    for (int same = 0; same < 2; same++)
+  for (int op = 0; op < OP_RENAME; op++)
+    {
+      double t0 = now_s ();
       for (int U = 0; U < U_MAX; U++)
 	for (int L = 0; L < L_MAX; L++)
-	  for (int U2 = 0; U2 < U_MAX; U2++)
-	    for (int L2 = 0; L2 < L_MAX; L2++)
-	      {
-		struct run r = { .op = op, .U = U, .L = L, .U2 = U2, .L2 = L2,
-				 .same_dir = same };
-		check_run (&r);
-		check_stale_guard (&r);
-	      }
+	  {
+	    struct run r = { .op = op, .U = U, .L = L };
+	    if (run_selected (&r))
+	      run_one (&r);
+	  }
+      if (sel_timing)
+	fprintf (stderr, "timing: %s %.2fs runs=%lu m1=%lu m2=%lu "
+		 "m2rec=%lu fail=%lu\n", op_names[op], now_s () - t0,
+		 n_runs, n_m1, n_m2, n_m2_recovery, n_fail);
+    }
+
+  for (int op = OP_RENAME; op < OP_MAX; op++)
+    {
+      double t0 = now_s ();
+      for (int same = 0; same < 2; same++)
+	for (int U = 0; U < U_MAX; U++)
+	  for (int L = 0; L < L_MAX; L++)
+	    for (int U2 = 0; U2 < U_MAX; U2++)
+	      for (int L2 = 0; L2 < L_MAX; L2++)
+		{
+		  struct run r = { .op = op, .U = U, .L = L, .U2 = U2,
+				   .L2 = L2, .same_dir = same };
+		  if (run_selected (&r))
+		    run_one (&r);
+		}
+      if (sel_timing)
+	fprintf (stderr, "timing: %s %.2fs runs=%lu m1=%lu m2=%lu "
+		 "m2rec=%lu fail=%lu\n", op_names[op], now_s () - t0,
+		 n_runs, n_m1, n_m2, n_m2_recovery, n_fail);
+    }
 
   if (failures)
     {
