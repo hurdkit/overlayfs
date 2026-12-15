@@ -53,15 +53,24 @@ model_mutations (void)
   return mutations;
 }
 
+/* The armed check is a single predicted branch in the disarmed
+   case (MF_NONE, the overwhelming majority: every replay mount
+   runs unarmed), so the 4e7+ gate calls per slice stay a counter
+   increment.  Sampling attributed ~20% to the three-way compare
+   chain under -pg, which is instrumentation overhead on an
+   inlined-nowhere hot leaf, not real work. */
 static error_t
 gate (void)
 {
   mutations++;
-  if (fault_mode == MF_CRASH && mutations == fault_at)
-    longjmp (model_crash_jmp, 1);
-  if ((fault_mode == MF_FAIL && mutations == fault_at)
-      || (fault_mode == MF_FAIL_FROM && mutations >= fault_at))
-    return EIO;
+  if (__glibc_unlikely (fault_mode != MF_NONE))
+    {
+      if (fault_mode == MF_CRASH && mutations == fault_at)
+	longjmp (model_crash_jmp, 1);
+      if ((fault_mode == MF_FAIL && mutations == fault_at)
+	  || (fault_mode == MF_FAIL_FROM && mutations >= fault_at))
+	return EIO;
+    }
   return 0;
 }
 

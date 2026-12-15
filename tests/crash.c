@@ -191,7 +191,10 @@ view_walk (struct view *v, const char *prefix, const struct layer_obj *dirs,
 	}
     }
 
-  struct merge *m = malloc (sizeof *m);
+  /* Stack, not heap: this oracle runs ~1e6 times per slice and the
+     merge is a few hundred bytes; malloc/free here was pure churn. */
+  struct merge mobj;
+  struct merge *m = &mobj;
   for (int k = 0; k < nnames; k++)
     {
       char path[64];
@@ -275,7 +278,6 @@ view_walk (struct view *v, const char *prefix, const struct layer_obj *dirs,
 	  view_walk (v, path, sub, nsub);
 	}
     }
-  free (m);
 }
 
 static int
@@ -360,16 +362,20 @@ view_move (struct view *v, const char *src, const char *dst)
 /* LENIENT names the one path whose data and attributes a machine crash
    may leave undefined: an object the operation made new.  Nothing was
    in it yet.  */
+/* view_eq with the lenient entry's index precomputed.  The lenient
+   path is one fixed string per run, and the M2 loops call view_eq
+   ~1e6 times per slice, so re-strcmping it per entry was
+   measurable.  LI < 0 means no entry is lenient (NULL or absent;
+   i == LI never fires). */
 static bool
-view_eq (const struct view *got, const struct view *want,
-	 const char *lenient)
+view_eq_at (const struct view *got, const struct view *want, int li)
 {
   if (got->n != want->n)
     return false;
   for (int i = 0; i < got->n; i++)
     {
       const struct vent *g = &got->e[i], *w = &want->e[i];
-      bool loose = lenient && strcmp (g->path, lenient) == 0;
+      bool loose = i == li;
       if (strcmp (g->path, w->path) != 0 || g->kind != w->kind)
 	return false;
       if (g->data != w->data && !(loose && g->data == -1))
@@ -379,6 +385,24 @@ view_eq (const struct view *got, const struct view *want,
 	return false;
     }
   return true;
+}
+
+static int
+view_lenient_index (const struct view *got, const char *lenient)
+{
+  if (!lenient)
+    return -1;
+  for (int i = 0; i < got->n; i++)
+    if (strcmp (got->e[i].path, lenient) == 0)
+      return i;
+  return -1;
+}
+
+static bool
+view_eq (const struct view *got, const struct view *want,
+	 const char *lenient)
+{
+  return view_eq_at (got, want, view_lenient_index (got, lenient));
 }
 
 static void
@@ -924,11 +948,21 @@ expect (const struct run *r, const struct view *v0, struct view *vn)
 static struct view V0, VN;
 static const char *new_path;    /* the object the operation makes new */
 
+/* legal() with VN's lenient index precomputed for V (the fold
+   hoists it to the call site, which knows V only after the mount;
+   it is still one scan, not one per entry). */
+static bool
+legal_at (const struct view *v, bool lenient, int li)
+{
+  return view_eq_at (v, &V0, -1)
+    || view_eq_at (v, &VN, lenient ? li : -1);
+}
+
 static bool
 legal (const struct view *v, bool lenient)
 {
-  return view_eq (v, &V0, NULL)
-    || view_eq (v, &VN, lenient ? new_path : NULL);
+  return legal_at (v, lenient,
+		   lenient ? view_lenient_index (v, new_path) : -1);
 }
 
 /* The plan renames the source to the target with one rename in upper,
@@ -1079,7 +1113,7 @@ check_m2_recovery (const struct run *r, const struct model *base, unsigned at,
 	return;
       stopped = model;
       nlog = model_nlog;
-      memcpy (log_stopped, model_log, sizeof log_stopped);
+      memcpy (log_stopped, model_log, nlog * sizeof *log_stopped);
       bool issued_now = issued
 	|| log_renames_across (env.staging.o.handle - 1);
       loose = model_machine_died (base, 0);
@@ -1087,7 +1121,7 @@ check_m2_recovery (const struct run *r, const struct model *base, unsigned at,
 	{
 	  model = stopped;
 	  model_nlog = nlog;
-	  memcpy (model_log, log_stopped, sizeof log_stopped);
+	  memcpy (model_log, log_stopped, nlog * sizeof *log_stopped);
 	  model_machine_died (base, drop2);
 	  mount ();
 	  view_take (&got, 0);
@@ -1373,7 +1407,10 @@ check_run (const struct run *r)
       model_arm (MF_NONE, 0);
       crashed = model;
       nlog_saved = model_nlog;
-      memcpy (log_saved, model_log, sizeof log_saved);
+      /* Only [0, nlog_saved) is ever read back (model_nlog is reset
+	 to it before each replay); copying the whole MLOG_MAX array
+	 per subset was ~20KB of churn in the hottest loop. */
+      memcpy (log_saved, model_log, nlog_saved * sizeof *log_saved);
       bool issued = log_renames_across (env0.staging.o.handle - 1);
 
       /* M1.  */
@@ -1433,7 +1470,7 @@ check_run (const struct run *r)
 	  model_torn_renames = torn;
 	  model = crashed;
 	  model_nlog = nlog_saved;
-	  memcpy (model_log, log_saved, sizeof log_saved);
+	  memcpy (model_log, log_saved, nlog_saved * sizeof *log_saved);
 	  unsigned loose = model_machine_died (&s0, 0);
 	  if (loose > 14)
 	    {
@@ -1445,7 +1482,7 @@ check_run (const struct run *r)
 	    {
 	      model = crashed;
 	      model_nlog = nlog_saved;
-	      memcpy (model_log, log_saved, sizeof log_saved);
+	      memcpy (model_log, log_saved, nlog_saved * sizeof *log_saved);
 	      model_machine_died (&s0, drop);
 	      m2base = model;
 	      if (at == total + 1)
