@@ -81,7 +81,7 @@ netfs_attempt_lookup (struct iouser *user, struct node *dir,
   uint64_t seq = node_change_seq ();
   struct ovl_stat st;
   struct merge m;
-  /* Raw-mode retained upper whiteout (see ovl_lookup_raw above):
+  /* Raw-mode retained whiteout (see ovl_lookup_raw above):
      function scope so synthesis after the scan can use it. */
   struct probe raw_wh;
   bool have_raw_wh = false;
@@ -138,10 +138,12 @@ netfs_attempt_lookup (struct iouser *user, struct node *dir,
     char whname[OVL_NAME_MAX + 1];
     bool want_wh = false;
     size_t tlen;
-    /* Raw mode: first upper whiteout probe, retained for synthesis
-       below when the merge answers negative.  Only the upper layer
-       can hold our whiteouts (layer_probe classifies whiteouts
-       only there); a lower chrdev 0:0 is a real device and merges
+    /* Raw mode: first whiteout probe, retained for synthesis
+       below when the merge answers negative.  layer_probe
+       classifies the exact chrdev 0:0 record in any layer, so a
+       lower that is itself an overlay (its upper whiteouts
+       surfacing raw) synthesizes the same way; a lower chrdev
+       0:0 with any other record is a real device and merges
        normally. */
     if (!merge_wh_target (name, len, &tlen) && len + 4 <= OVL_NAME_MAX)
       {
@@ -154,7 +156,7 @@ netfs_attempt_lookup (struct iouser *user, struct node *dir,
       {
         struct probe p;
         layer_probe (node_layer_dir (dir, i), name, i + 1 < n, &p);
-        /* Raw mode: remember the first upper whiteout at NAME
+        /* Raw mode: remember the first whiteout at NAME
            (chrdev entry itself, not a sibling OCI marker) with its
            object retained, for synthesis below.  The ordinary
            probe drops whiteout objects; re-probe raw to keep one. */
@@ -216,7 +218,7 @@ netfs_attempt_lookup (struct iouser *user, struct node *dir,
 
   if (m.kind == V_NEGATIVE && have_raw_wh)
     {
-      /* Raw lookup over an upper whiteout: hand back a node for
+      /* Raw lookup over a whiteout: hand back a node for
          the whiteout object itself (stat chrdev 0:0) instead of
          ENOENT.  The merge answered negative, which is correct
          for merged clients; the raw client (a nested overlay's

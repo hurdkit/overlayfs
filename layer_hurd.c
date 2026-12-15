@@ -846,11 +846,20 @@ layer_probe_impl (const struct layer_obj *dir, const char *name,
      and file_get_translator synthesizes the record from
      major/minor.  A devnode inode carries both S_IFCHR and a real
      passive record, so passive_trans alone cannot separate them;
-     the exact record can.  Only the upper layer can hold whiteouts
-     we made; a lower chrdev 0:0 with any other record is a real
-     device. */
-  if (S_ISCHR (out->st.mode) && out->st.rdev == 0
-      && dir->layer == OVL_UPPER)
+     the exact record can.  The exact record classifies in ANY
+     layer, not just the upper: a nested overlay's lower is its parent overlay,
+     whose upper whiteouts surface through that lower (the raw
+     probe path hands them up classified, but the parent answers
+     merged lookups ENOENT for them, and a lower-layer probe that
+     only checks the upper would then miss the entry entirely or,
+     worse, synthesize the whiteout inode as a regular chrdev
+     file in the child's merged view -- observed live: a depth-1
+     child's /var/lib/subhurds/mnt resolved to a chrdev file
+     instead of ENOENT, severing sibling-mount traversal for
+     depth-2 boots).  A real chrdev 0:0 device in a lower carries
+     a devnode (or no) record, never exactly this one, so the
+     exact-record test stays safe there. */
+  if (S_ISCHR (out->st.mode) && out->st.rdev == 0)
     {
       static const char whiteout_rec[] = OVL_REC_CHRDEV "\0" "0\0" "0";
       char *argz = NULL;
