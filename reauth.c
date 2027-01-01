@@ -113,6 +113,7 @@ reauth_child_auth (void)
    so they are parented by the child's proc server and inherit the
    child's privileged ports (notably the boot device master). */
 static mach_port_t child_proc_handle = MACH_PORT_NULL;
+static bool child_proc_relay_worked;
 
 void
 reauth_set_child_proc (mach_port_t handle)
@@ -121,6 +122,7 @@ reauth_set_child_proc (mach_port_t handle)
   pthread_mutex_lock (&child_handles_lock);
   old = child_proc_handle;
   child_proc_handle = handle;
+  child_proc_relay_worked = false;
   pthread_mutex_unlock (&child_handles_lock);
   if (old != MACH_PORT_NULL)
     mach_port_deallocate (mach_task_self (), old);
@@ -134,6 +136,26 @@ reauth_child_proc (void)
   h = borrow_handle (child_proc_handle);
   pthread_mutex_unlock (&child_handles_lock);
   return h;
+}
+
+bool
+reauth_child_proc_relay_worked (void)
+{
+  bool worked;
+  pthread_mutex_lock (&child_handles_lock);
+  worked = child_proc_relay_worked;
+  pthread_mutex_unlock (&child_handles_lock);
+  return worked;
+}
+
+void
+reauth_note_child_proc_relay_worked (mach_port_t handle)
+{
+  pthread_mutex_lock (&child_handles_lock);
+  /* The caller's proc reference keeps HANDLE from being recycled. */
+  if (child_proc_handle == handle)
+    child_proc_relay_worked = true;
+  pthread_mutex_unlock (&child_handles_lock);
 }
 
 /* Child exec-server file port (see reauth.h).  Discovered by the
