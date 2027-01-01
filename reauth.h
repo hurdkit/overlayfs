@@ -5,6 +5,7 @@
 
 #include <mach/port.h>
 #include <hurd/auth.h>
+#include <stdbool.h>
 
 /* Register (take ownership of) the child auth handle relayed to
    by io_reauthenticate (MACH_PORT_NULL clears it, dropping the
@@ -23,6 +24,11 @@ void reauth_set_child_proc (mach_port_t handle);
 
 /* Current child proc handle (borrowed, +1 owed), or MACH_PORT_NULL. */
 mach_port_t reauth_child_proc (void);
+
+/* Whether an autostarted task has successfully used the child proc
+   relay; re-registration resets this. */
+bool reauth_child_proc_relay_worked (void);
+void reauth_note_child_proc_relay_worked (mach_port_t handle);
 
 /* Child exec-server file port discovered by the namespace thread
    (exec.c forwards file_exec_paths there instead of looking up

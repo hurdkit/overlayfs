@@ -50,11 +50,12 @@
    it): the top proc server relays new-task notifications for
    tasks we create to the child proc server.  The relay is
    asynchronous, so proc_task2proc below retries briefly on ESRCH
-   when substituted.  The proc-reauthentication step is skipped
-   only when the auth was substituted without the proc (no child
-   proc registered): then proc and auth would cross.  With no
-   child registered (plain top-level mounts) behaviour is exactly
-   libfshelp's.
+   when substituted.  Until the relay has succeeded once, the retry
+   uses a short startup bound; later transient misses get the full
+   bound.  The proc-reauthentication step is skipped only when the
+   auth was substituted without the proc (no child proc registered):
+   then proc and auth would cross.  With no child registered (plain
+   top-level mounts) behaviour is exactly libfshelp's.
 
    Defining fshelp_start_translator_long here pre-empts libfshelp's
    copy.  Port rights: the ports array arrives COPY_SEND; the
@@ -575,13 +576,15 @@ fshelp_start_translator_long (fshelp_open_fn_t underlying_open_fn,
 
   proc_child (proc, task);
   err = proc_task2proc (proc, task, &ports[INIT_PORT_PROC]);
-  /* The namespace relay is asynchronous: the child proc server may
-     not have created this task's record yet (ESRCH).  Retry briefly
-     when substituting (the common top-level path never misses). */
+  /* Until the child proc relay has succeeded once, ESRCH may mean
+     that registration is missing and no retry can help; keep the
+     startup probe short.  Once the relay is known to work, later
+     misses are per-task ordering races and get the original grace. */
   if (err == ESRCH && substituted_auth)
     {
       int tries;
-      for (tries = 0; tries < 200 && err == ESRCH; tries++)
+      int max_tries = reauth_child_proc_relay_worked () ? 200 : 10;
+      for (tries = 0; tries < max_tries && err == ESRCH; tries++)
 	{
 	  struct timespec ts = { 0, 25 * 1000 * 1000 };
 	  nanosleep (&ts, NULL);
@@ -612,6 +615,8 @@ fshelp_start_translator_long (fshelp_open_fn_t underlying_open_fn,
 	  mach_port_deallocate (mach_task_self (), topproc);
 	}
     }
+  if (!err && substituted_proc)
+    reauth_note_child_proc_relay_worked (proc);
   if (!err)
     {
       err = proc_setowner (ports[INIT_PORT_PROC],
